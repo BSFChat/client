@@ -1941,7 +1941,7 @@ void MatrixClient::getRoomMessages(const QString& roomId, const QString& from,
             auto j = json::parse(data.toStdString());
             bsfchat::MessagesResponse resp;
             bsfchat::from_json(j, resp);
-            emit messagesResult(roomId, resp);
+            emit messagesResult(roomId, from, resp);
         } catch (const std::exception& e) {
             emit messagesError(roomId, from, QString::fromStdString(e.what()));
         }
