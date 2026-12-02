@@ -815,6 +815,7 @@ Rectangle {
             // raise an alarm. Colour and wording carry this one.
             Text {
                 Accessible.ignored: true
+                textFormat: Text.PlainText
                 text: inputRoot.blockedSend
                     ? qsTr("Message cannot be sent")
                     : qsTr("Sent as a file")

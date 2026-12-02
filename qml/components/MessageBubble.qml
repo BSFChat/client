@@ -2160,6 +2160,7 @@ Item {
         spacing: Theme.sp.s3
         z: 2
         Text {
+            textFormat: Text.PlainText
             text: bubble.failureReason !== ""
                 ? qsTr("Not sent: %1").arg(bubble.failureReason)
                 : qsTr("Not sent")
