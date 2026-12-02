@@ -571,7 +571,12 @@ signals:
     // the roomId in the body, and without it the handler can apply
     // results to the wrong model when a room switch happens between
     // request and response (race on cold start, observed v0.0.34).
-    void messagesResult(const QString& roomId,
+    //
+    // `from` is the token this request was SENT with ("" for an open), not
+    // the response's `start`. The server's `start` is "s<N>" even for a
+    // from-less request (since v0.0.53), so the receiver cannot take it as
+    // the request's own `from` and match it against the history fill.
+    void messagesResult(const QString& roomId, const QString& from,
                         const bsfchat::MessagesResponse& response);
     // `roomId` and `from` identify the request, as they do for a result:
     // without them a failure could not be matched to the history fill it

@@ -702,7 +702,8 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     // covers the A -> B -> A case, where the room id alone cannot tell the
     // first visit's answer from the second's.
     connect(m_client, &MatrixClient::messagesResult, this,
-            [this](const QString& roomId, const bsfchat::MessagesResponse& resp) {
+            [this](const QString& roomId, const QString& requestedFrom,
+                   const bsfchat::MessagesResponse& resp) {
         if (roomId != m_activeRoomId) return;
         auto events = resp.chunk;
         // Server returns dir=b newest-first; reverse to chronological.
@@ -710,9 +711,11 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
         QVector<bsfchat::RoomEvent> vec;
         vec.reserve(static_cast<int>(events.size()));
         for (auto& e : events) vec.push_back(std::move(e));
-        // The server echoes `from` as `start`, and omits it for the newest
-        // page — which is the "" an open requested with.
-        const QString from = resp.start ? QString::fromStdString(*resp.start) : QString();
+        // The token this page was requested with, as sent. Not `resp.start`:
+        // the server answers a from-less open with "s<N>" as its start, which
+        // never matched the fill's "" and dropped the first page, leaving the
+        // history spinner up (see MessageModel::absorbHistoryPage).
+        const QString& from = requestedFrom;
         // No `end` means the start of the room's history.
         const QString end = resp.end ? QString::fromStdString(*resp.end) : QString();
 
