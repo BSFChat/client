@@ -222,28 +222,22 @@ TestCase {
         tryCompare(inputArea(), "text", "");
     }
 
-    // The refusal path, which is the other half of "armed". An over-length
-    // message must not be sendable by tapping — Return and the accessible
-    // press action are checked inside sendCurrentMessage(), but the button's
-    // own MouseArea is gated separately, and a control that looks pressable
-    // and silently does nothing is worse than one that looks disabled.
-    function test_e_an_over_length_message_disarms_the_control() {
+    // Over the message limit is no longer a refusal: text longer than a
+    // message but within the upload limit is sent as message.txt (PR #46), so
+    // the control stays armed and the whole body goes to the client, which
+    // plans the file. The refusal for text beyond the upload limit needs a
+    // 50 MB string and is not exercised here.
+    function test_e_an_over_length_message_is_sent_as_a_file() {
         // maxMessageBytes is 65536 in the stub, matching the server default.
         var big = "x".repeat(70000);
         typeInto(big);
 
         var b = sendControl();
-        tryCompare(b, "opacity", 0.0);
-        mouseClick(b);
-        compare(conn().sendCalls(), 0,
-                "an over-length message was sent by tapping");
-
-        // Back under the limit and it arms again — so the disarm is the
-        // limit talking, not the control having died.
-        typeInto("short again");
         tryCompare(b, "opacity", 1.0);
         mouseClick(b);
-        tryVerify(function() { return conn().sendCalls() === 1; });
-        compare(conn().lastSentBody(), "short again");
+        tryVerify(function() { return conn().sendCalls() === 1; },
+                  5000, "an over-length message was not handed to the client");
+        compare(conn().lastSentBody().length, 70000,
+                "the whole body must reach the client to be sent as a file");
     }
 }
