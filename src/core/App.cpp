@@ -21,4 +21,21 @@ App::App(QObject* parent)
             m_notificationManager, &NotificationManager::refreshBackgroundSync);
 }
 
-App::~App() = default;
+// Explicit, in reverse order of dependency. Left to QObject, the children
+// would go in creation order: Settings first, then ServerManager, whose
+// ServerConnections are destroyed while NotificationManager and PushManager
+// are still alive and still connected to them. PushManager's
+// QObject::destroyed handler drops the account, PushRegistrar::stateChanged
+// runs refreshStatus(), and that read the already-freed Settings: a crash
+// on every quit (macOS 26.3, 2026-12-15; tests/test_app_teardown.cpp).
+//
+// PushManager going first also means a shutdown never reaches its
+// connection-destroyed handler at all, which is what is wanted: quitting
+// leaves the server-side pusher registered.
+App::~App()
+{
+    delete m_pushManager;
+    delete m_notificationManager;
+    delete m_serverManager;   // the ServerConnections die here
+    delete m_settings;        // last: everything above holds a raw Settings*
+}
