@@ -240,4 +240,37 @@ TestCase {
         compare(conn().lastSentBody().length, 70000,
                 "the whole body must reach the client to be sent as a file");
     }
+
+    // ── 3. keys ──────────────────────────────────────────────────────
+
+    // Keys.onEscapePressed runs before Keys.onPressed and starts out
+    // accepted, so the popup's own Esc branch never ran: Esc with the
+    // mention popup open cancelled the reply underneath it instead.
+    function test_f_escape_closes_the_popup_before_the_reply() {
+        composer.beginReplying("$target:x", "bob", "hi there");
+        var ta = inputArea();
+        ta.forceActiveFocus();
+        ta.text = "@";
+        ta.cursorPosition = 1;
+        tryVerify(function() { return composer.mentionAnchor >= 0; },
+                  2000, "typing @ opened no mention popup");
+        keyClick(Qt.Key_Escape);
+        compare(composer.mentionAnchor, -1, "Esc did not close the mention popup");
+        compare(composer.replyToEventId, "$target:x",
+                "Esc with a popup open cancelled the reply instead");
+        keyClick(Qt.Key_Escape);
+        compare(composer.replyToEventId, "", "a second Esc did not cancel the reply");
+    }
+
+    // The keypad's Enter sends like Return does; it used to insert a newline.
+    function test_g_keypad_enter_sends() {
+        var ta = inputArea();
+        ta.forceActiveFocus();
+        typeInto("from the keypad");
+        compare(conn().sendCalls(), 0);
+        keyClick(Qt.Key_Enter, Qt.KeypadModifier);
+        tryVerify(function() { return conn().sendCalls() === 1; },
+                  3000, "keypad Enter did not send");
+        compare(conn().lastSentBody(), "from the keypad");
+    }
 }

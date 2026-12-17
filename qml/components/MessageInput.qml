@@ -902,9 +902,20 @@ Rectangle {
                     if (inputRoot.slowmodeRemaining > 0)
                         return "Slowmode — " + inputRoot.slowmodeRemaining + "s";
                     if (inputRoot.uploading) return "Uploading…";
-                    return "Message #" + inputRoot.roomName;
+                    return placeholderMetrics.elidedText;
                 }
                 placeholderTextColor: Theme.fg3
+                // One line, elided. The placeholder wraps with the TextArea
+                // and counts towards its implicit height, so a long channel
+                // name grew an empty composer to six lines.
+                TextMetrics {
+                    id: placeholderMetrics
+                    font: inputArea.font
+                    text: "Message #" + inputRoot.roomName
+                    elide: Text.ElideRight
+                    elideWidth: Math.max(0, inputArea.width - inputArea.leftPadding
+                                            - inputArea.rightPadding - 2)
+                }
 
                 Accessible.role: Accessible.EditableText
                 Accessible.name: inputRoot.roomName !== ""
@@ -988,7 +999,7 @@ Rectangle {
                             return;
                         }
                         if (event.key === Qt.Key_Tab
-                            || (event.key === Qt.Key_Return
+                            || ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
                                 && !(event.modifiers & Qt.ShiftModifier))) {
                             if (members.length > 0) {
                                 inputRoot._insertMention(
@@ -1108,7 +1119,7 @@ Rectangle {
                         return;
                     }
                 }
-                Keys.onReturnPressed: (event) => {
+                function _returnPressed(event) {
                     // An open mention or slash popup owns Enter. Qt runs this
                     // specific handler BEFORE Keys.onPressed, so without
                     // handing the event on, Enter sent the half-typed text
@@ -1132,13 +1143,32 @@ Rectangle {
                         event.accepted = true;
                     }
                 }
+                Keys.onReturnPressed: (event) => _returnPressed(event)
+                // The keypad's Enter is a different key with its own
+                // handler; without this it inserted a newline.
+                Keys.onEnterPressed: (event) => _returnPressed(event)
                 Keys.onEscapePressed: (event) => {
+                    // Like Enter above: this runs BEFORE Keys.onPressed and
+                    // starts out accepted, so the Esc branches there that
+                    // close the mention, emoji and slash popups never ran,
+                    // and Esc with a popup open cancelled the edit or reply
+                    // underneath it instead. An open popup gets Esc first.
+                    if (inputRoot.mentionAnchor >= 0 || inputRoot.emojiAnchor >= 0
+                        || (inputRoot.slashAnchor >= 0
+                            && inputRoot._slashMatches().length > 0)) {
+                        event.accepted = false;
+                        return;
+                    }
                     if (inputRoot.editingEventId !== "") {
                         inputRoot.cancelEditing();
                         event.accepted = true;
                     } else if (inputRoot.replyToEventId !== "") {
                         inputRoot.cancelReplying();
                         event.accepted = true;
+                    } else {
+                        // Nothing to cancel here: let it reach whatever
+                        // encloses the composer.
+                        event.accepted = false;
                     }
                 }
             }
