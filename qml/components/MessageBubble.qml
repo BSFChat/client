@@ -386,11 +386,15 @@ Item {
     // True when we can show the "Delete" menu item. Either we sent the
     // message, or we have MANAGE_MESSAGES in the active room.
     // permissionsGeneration is the NOTIFY the invokable lacks (U-7).
-    readonly property bool canDelete: isOwnMessage
+    //
+    // Never for a message the server has not given an id yet: a redaction
+    // needs one, and the menu item did nothing. A failed one is discarded
+    // instead (see the context menu).
+    readonly property bool canDelete: eventId !== "" && (isOwnMessage
         || (serverManager.activeServer
             && serverManager.activeServer.permissionsGeneration >= 0
             && serverManager.activeServer.canManageMessages(
-                   serverManager.activeServer.activeRoomId))
+                   serverManager.activeServer.activeRoomId)))
 
     // ── Popups are built on first use, not per row ───────────────────
     //
@@ -518,16 +522,21 @@ Item {
             implicitWidth: 200
         }
 
+        // Reply, forward, thread, react, link, pin, report and delete all
+        // name the message by its event id, so none of them can act on a
+        // local echo that has not been sent: they are hidden until it is.
         CtxItem {
             text: qsTr("Reply")
             iconName: "reply"
             shortcut: Theme.isMobile ? "" : "R"
+            visible: bubble.eventId !== ""
             onTriggered: bubble.replyRequested(bubble.eventId, bubble.body,
                                                bubble.senderDisplayName)
         }
         CtxItem {
             text: qsTr("Forward")
             iconName: "forward"
+            visible: bubble.eventId !== ""
             onTriggered: bubble.forwardRequested(bubble.eventId, bubble.body,
                                                  bubble.senderDisplayName)
         }
@@ -540,6 +549,7 @@ Item {
                   : (bubble.threadReplyCount > 0 ? qsTr("Open Thread")
                                                  : qsTr("Reply in Thread"))
             iconName: "forward"
+            visible: bubble.eventId !== ""
             onTriggered: {
                 var target = bubble.threadRootId !== ""
                     ? bubble.threadRootId : bubble.eventId;
@@ -577,6 +587,7 @@ Item {
             text: qsTr("Add reaction")
             iconName: "smile-plus"
             shortcut: Theme.isMobile ? "" : "+"
+            visible: bubble.eventId !== ""
             onTriggered: bubble.openReactPicker()
         }
         CtxItem {
@@ -600,6 +611,7 @@ Item {
         CtxItem {
             text: qsTr("Copy message link")
             iconName: "link"
+            visible: bubble.eventId !== ""
             onTriggered: bubble.copyLinkRequested(bubble.eventId)
         }
 
@@ -613,6 +625,7 @@ Item {
                 return qsTr("Pin message");
             }
             iconName: "pin"
+            visible: bubble.eventId !== ""
             enabled: {
                 var s = serverManager.activeServer;
                 if (!s) return false;
@@ -626,7 +639,9 @@ Item {
         }
 
         MenuSeparator {
-            visible: bubble.canDelete || !bubble.senderIsSelf
+            visible: bubble.canDelete || (!bubble.senderIsSelf && bubble.eventId !== "")
+                     || (bubble.eventId === "" && bubble.localId !== ""
+                         && bubble.deliveryState === 2)
             contentItem: Rectangle {
                 implicitWidth: 160
                 implicitHeight: 1
@@ -640,7 +655,7 @@ Item {
         CtxItem {
             text: qsTr("Report message…")
             iconName: "bolt"
-            visible: !bubble.senderIsSelf
+            visible: !bubble.senderIsSelf && bubble.eventId !== ""
             onTriggered: Window.window.openReportDialog(
                 "message", bubble.sender, bubble.senderDisplayName,
                 serverManager.activeServer ? serverManager.activeServer.activeRoomId : "",
@@ -654,6 +669,17 @@ Item {
             labelColor: Theme.danger
             visible: bubble.canDelete
             onTriggered: bubble.deleteRequested(bubble.eventId)
+        }
+        // What "delete" means for a message that never reached the server:
+        // the same Discard as the link under it.
+        CtxItem {
+            text: qsTr("Discard message")
+            iconName: "x"
+            shortcut: Theme.isMobile ? "" : "Del"
+            labelColor: Theme.danger
+            visible: bubble.eventId === "" && bubble.localId !== ""
+                     && bubble.deliveryState === 2
+            onTriggered: bubble.discardRequested(bubble.localId)
         }
     }
     }
@@ -821,11 +847,16 @@ Item {
         // onto a button itself.
         // Every message kind, not just m.text: an image or a file can be
         // replied to, reacted to and forwarded just the same.
+        //
+        // Through a plain property the bar writes, not `item.anyButtonHovered`:
+        // reading the Loader's own `item` here made `active` depend on what
+        // `active` creates, a binding loop reported for every row.
         active: bubble.eventId !== "" && (bubble.bubbleHovered
-                 || (hoverActionsLoader.item !== null
-                     && hoverActionsLoader.item.anyButtonHovered === true))
+                 || bubble._hoverBarHovered)
         sourceComponent: hoverActionsComponent
+        onItemChanged: if (!item) bubble._hoverBarHovered = false
     }
+    property bool _hoverBarHovered: false
     Component {
         id: hoverActionsComponent
     Row {
@@ -836,6 +867,7 @@ Item {
                  || copyLinkMouse.containsMouse
                  || reactMouse.containsMouse
                  || editMouse.containsMouse
+        onAnyButtonHoveredChanged: bubble._hoverBarHovered = anyButtonHovered
 
         // Reply
         Rectangle {
@@ -1324,12 +1356,18 @@ Item {
             Loader {
                 Layout.fillWidth: true
                 Layout.preferredHeight: item ? item.implicitHeight : 0
-                active: bubble.msgtype === "m.image" && bubble.mediaUrl !== ""
+                // Keyed on the mxc as well as the URL: an image whose media
+                // ticket is refused (or not minted yet) has no URL, and used
+                // to render as nothing at all. The box below shows it as
+                // loading, then as unavailable, with its file name under it.
+                active: bubble.msgtype === "m.image"
+                        && (bubble.mediaUrl !== "" || bubble.mediaMxc !== "")
                 sourceComponent: Component {
                     ColumnLayout {
                         spacing: Theme.sp.s1
 
                         Rectangle {
+                            id: imageBox
                             // Cap at 260 on mobile so the image doesn't
                             // overflow the narrow phone bubble. Desktop
                             // keeps the 400×300 inline-image norm.
@@ -1392,6 +1430,17 @@ Item {
                                 sourceSize.height: Math.ceil(parent.boxH * Screen.devicePixelRatio)
                             }
 
+                            // No URL yet is "loading" for a while — the ticket
+                            // is one short round trip — and then a failure:
+                            // a ticket the server refuses never arrives.
+                            property bool noUrlGaveUp: false
+                            Timer {
+                                interval: 4000
+                                running: mediaImage.status === Image.Null
+                                         && !imageBox.noUrlGaveUp
+                                onTriggered: imageBox.noUrlGaveUp = true
+                            }
+
                             // Loading placeholder — subtle bg2 on the
                             // card, "Loading…" copy, accent progress bar
                             // along the bottom edge tracking real bytes
@@ -1406,6 +1455,8 @@ Item {
                                 // words, not information.
                                 Accessible.ignored: true
                                 visible: mediaImage.status === Image.Loading
+                                         || (mediaImage.status === Image.Null
+                                             && !imageBox.noUrlGaveUp)
 
                                 ColumnLayout {
                                     anchors.centerIn: parent
@@ -1456,6 +1507,8 @@ Item {
                                 Accessible.role: Accessible.StaticText
                                 Accessible.name: qsTr("This image could not be loaded")
                                 visible: mediaImage.status === Image.Error
+                                         || (mediaImage.status === Image.Null
+                                             && imageBox.noUrlGaveUp)
 
                                 ColumnLayout {
                                     anchors.centerIn: parent
@@ -1800,6 +1853,11 @@ Item {
                 model: bubble._previewUrls
                 delegate: LinkPreview {
                     Layout.topMargin: 4
+                    // Up to its natural 420 (video 480) and no wider than the
+                    // column: at a fixed width it ran past the edge of a
+                    // narrow window or a phone.
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: implicitWidth
                     url: modelData
                 }
             }
@@ -1905,32 +1963,38 @@ Item {
                         // the strings match what people see everywhere
                         // else. Our own reaction surfaces as "you" for
                         // extra self-recognition.
-                        ToolTip.visible: chipMouse.containsMouse
-                                        && chip.width > 0
-                        ToolTip.delay: 500
-                        ToolTip.text: {
-                            if (!entry) return "";
-                            var ids = entry.userIds || [];
-                            if (ids.length === 0) return entry.emoji;
-                            var names = [];
-                            var ownId = serverManager.activeServer
-                                        ? serverManager.activeServer.userId : "";
-                            for (var i = 0; i < Math.min(ids.length, 6); ++i) {
-                                if (ids[i] === ownId) {
-                                    names.push("you");
-                                } else if (serverManager.activeServer
-                                           && serverManager.activeServer.memberListModel) {
-                                    var n = serverManager.activeServer
-                                        .memberListModel.displayNameForUser(ids[i]);
-                                    names.push(n && n.length > 0 ? n : ids[i]);
-                                } else {
-                                    names.push(ids[i]);
+                        // Plain text: these are other people's display
+                        // names and their chosen emoji keys, and a ToolTip's
+                        // own Text would render `<img src=…>` in one as a
+                        // fetch from every client that hovers the chip.
+                        PlainToolTip {
+                            visible: chipMouse.containsMouse
+                                     && chip.width > 0
+                            delay: 500
+                            text: {
+                                if (!entry) return "";
+                                var ids = entry.userIds || [];
+                                if (ids.length === 0) return entry.emoji;
+                                var names = [];
+                                var ownId = serverManager.activeServer
+                                            ? serverManager.activeServer.userId : "";
+                                for (var i = 0; i < Math.min(ids.length, 6); ++i) {
+                                    if (ids[i] === ownId) {
+                                        names.push("you");
+                                    } else if (serverManager.activeServer
+                                               && serverManager.activeServer.memberListModel) {
+                                        var n = serverManager.activeServer
+                                            .memberListModel.displayNameForUser(ids[i]);
+                                        names.push(n && n.length > 0 ? n : ids[i]);
+                                    } else {
+                                        names.push(ids[i]);
+                                    }
                                 }
+                                var more = ids.length - names.length;
+                                var list = names.join(", ");
+                                if (more > 0) list += " and " + more + " more";
+                                return list + " reacted with " + entry.emoji;
                             }
-                            var more = ids.length - names.length;
-                            var list = names.join(", ");
-                            if (more > 0) list += " and " + more + " more";
-                            return list + " reacted with " + entry.emoji;
                         }
                     }
                 }

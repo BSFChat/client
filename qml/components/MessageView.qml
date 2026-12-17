@@ -327,6 +327,14 @@ Rectangle {
                 Text {
                     textFormat: Text.PlainText
                     text: serverManager.activeServer ? serverManager.activeServer.activeRoomName : ""
+                    // Its own width when there is room, elided when there is
+                    // not: at its full implicit width a long channel name
+                    // pushed the pin, search and member buttons off the end
+                    // of the header.
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: implicitWidth
+                    Layout.minimumWidth: Math.min(implicitWidth, 80)
                     font.family: Theme.fontSans
                     font.pixelSize: Theme.fontSize.lg
                     font.weight: Theme.fontWeight.semibold
@@ -598,6 +606,20 @@ Rectangle {
                     else appSettings.setLastReadTs(_currentRoomId, ts);
                 }
 
+                // Rows count as read only while someone can be reading them:
+                // the timeline is on screen (not swapped out for the voice
+                // room's view, which keeps the text room active underneath)
+                // and the window is the active one. The connection's own
+                // viewingVoiceRoom is checked as well as `visible`, because
+                // the shells flip it before the page swap lands.
+                function _timelineOnScreen() {
+                    var s = serverManager.activeServer;
+                    if (s && s.viewingVoiceRoom === true) return false;
+                    if (!messageViewRoot.visible) return false;
+                    var w = messageListView.Window.window;
+                    return !w || w.active;
+                }
+
                 // Continuously refresh the persisted last-read marker
                 // while the user is parked at the bottom of the loaded
                 // history. Called from `onCountChanged` whenever new
@@ -611,6 +633,7 @@ Rectangle {
                 function _persistLastReadIfAtBottom() {
                     if (!atBottom) return;
                     if (!_currentRoomId) return;
+                    if (!_timelineOnScreen()) return;
                     var mm = messageModelRef;   // never the view's `model`
                     if (!mm) return;
                     if (mm !== _currentModel) return;   // see above
@@ -809,6 +832,25 @@ Rectangle {
                 // so the working form reports as a missing property. (Do not
                 // start a comment line in this file with the linter's own
                 // name, either — it reads that as a directive.)
+                // Back on screen at the bottom: what arrived meanwhile has
+                // now been seen.
+                Connections {
+                    target: messageListView.Window.window
+                    ignoreUnknownSignals: true
+                    function onActiveChanged() { messageListView._persistLastReadIfAtBottom(); }
+                }
+                Connections {
+                    target: messageViewRoot
+                    function onVisibleChanged() { messageListView._persistLastReadIfAtBottom(); }
+                }
+                Connections {
+                    target: serverManager.activeServer
+                    ignoreUnknownSignals: true
+                    function onViewingVoiceRoomChanged() {
+                        messageListView._persistLastReadIfAtBottom();
+                    }
+                }
+
                 Connections {
                     target: Application
                     function onStateChanged() {
@@ -1359,7 +1401,7 @@ Rectangle {
                         bubble.openContextMenuFromKeyboard();
                         return;
                     }
-                    if (mods === 0 && k === Qt.Key_R) {
+                    if (mods === 0 && k === Qt.Key_R && bubble.eventId !== "") {
                         bubble.replyRequested(bubble.eventId, bubble.body,
                                               bubble.senderDisplayName);
                         return;
@@ -1374,9 +1416,16 @@ Rectangle {
                         bubble.deleteRequested(bubble.eventId);
                         return;
                     }
+                    // A failed send has no event to delete; Del discards it.
+                    if (mods === 0 && (k === Qt.Key_Delete || k === Qt.Key_Backspace)
+                        && bubble.eventId === "" && bubble.localId !== ""
+                        && bubble.deliveryState === 2) {
+                        bubble.discardRequested(bubble.localId);
+                        return;
+                    }
                     // `+` however the layout produces it (Shift+= on US keys,
                     // a dedicated key elsewhere, the keypad).
-                    if (event.text === "+" || k === Qt.Key_Plus) {
+                    if ((event.text === "+" || k === Qt.Key_Plus) && bubble.eventId !== "") {
                         _kbPopupPending = true;
                         bubble.openReactPicker();
                         return;
@@ -1790,7 +1839,14 @@ Rectangle {
                 }
 
                 delegate: Column {
+                    // Clear of the scroll bar, which overlays the list's right
+                    // edge: file cards and wrapped text ran under it. A fixed
+                    // reservation, not one tied to the bar's visibility — see
+                    // ThemedScrollBar.reservedWidth. On a phone the bar is a
+                    // transient non-interactive hairline and the width is
+                    // worth more.
                     width: messageListView.width
+                           - (Theme.isMobile ? 0 : verticalScrollBar.reservedWidth)
                     spacing: 0
                     // For keyboard navigation (_kbFocusIndex).
                     readonly property alias bubble: rowBubble
@@ -2507,7 +2563,8 @@ Rectangle {
                     required property int index
                     width: ListView.view.width
                     height: 66
-                    color: pinRowHover.containsMouse ? Theme.bg2 : "transparent"
+                    color: pinRowHover.containsMouse || unpinMouse.containsMouse
+                           ? Theme.bg2 : "transparent"
                     Behavior on color { ColorAnimation { duration: Theme.motion.fastMs } }
 
                     // Look up the pinned event's preview fields from the
@@ -2518,6 +2575,29 @@ Rectangle {
                         if (!s || !s.messageModel) return null;
                         var p = s.messageModel.eventPreview(modelData);
                         return (p && p.sender !== undefined) ? p : null;
+                    }
+
+                    // Declared BEFORE the row's contents, so it sits under
+                    // them: declared after, it covered the Unpin button and
+                    // every click on the "x" jumped to the message instead.
+                    MouseArea {
+                        id: pinRowHover
+                        Accessible.role: Accessible.ListItem
+                        Accessible.name: preview && preview.body && preview.body.length > 0
+                            ? qsTr("Pinned: %1").arg(preview.body)
+                            : qsTr("A pinned message that has not loaded yet")
+                        Accessible.description: qsTr("Go to it in the timeline")
+                        Accessible.onPressAction: {
+                            messageListView.jumpToLoadedEvent(modelData);
+                            pinnedPopover.close();
+                        }
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            messageListView.jumpToLoadedEvent(modelData);
+                            pinnedPopover.close();
+                        }
                     }
 
                     ColumnLayout {
@@ -2561,7 +2641,8 @@ Rectangle {
                                 size: 12
                                 color: unpinMouse.containsMouse
                                     ? Theme.danger : Theme.fg3
-                                opacity: (Theme.isMobile || pinRowHover.containsMouse)
+                                opacity: (Theme.isMobile || pinRowHover.containsMouse
+                                          || unpinMouse.containsMouse)
                                     ? 1.0 : 0.0
                                 Behavior on opacity { NumberAnimation { duration: Theme.motion.fastMs } }
                                 MouseArea {
@@ -2605,25 +2686,6 @@ Rectangle {
                         }
                     }
 
-                    MouseArea {
-                        id: pinRowHover
-                        Accessible.role: Accessible.ListItem
-                        Accessible.name: preview && preview.body && preview.body.length > 0
-                            ? qsTr("Pinned: %1").arg(preview.body)
-                            : qsTr("A pinned message that has not loaded yet")
-                        Accessible.description: qsTr("Go to it in the timeline")
-                        Accessible.onPressAction: {
-                            messageListView.jumpToLoadedEvent(modelData);
-                            pinnedPopover.close();
-                        }
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            messageListView.jumpToLoadedEvent(modelData);
-                            pinnedPopover.close();
-                        }
-                    }
                 }
             }
 
@@ -2713,7 +2775,8 @@ Rectangle {
         onClosed: messageListView._kbRestoreSoon()
         parent: Overlay.overlay
         anchors.centerIn: Overlay.overlay
-        width: 420
+        // Fits a phone: the margin ForwardDialog keeps.
+        width: Math.min(420, (parent ? parent.width : 420) - 32)
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         padding: Theme.sp.s7
@@ -2894,7 +2957,7 @@ Rectangle {
         id: editHistoryDialog
         parent: Overlay.overlay
         anchors.centerIn: Overlay.overlay
-        width: 480
+        width: Math.min(480, (parent ? parent.width : 480) - 32)
         height: Math.min(parent ? parent.height * 0.7 : 480, 560)
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
