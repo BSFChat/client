@@ -1560,7 +1560,13 @@ void MatrixClient::setAvatarUrl(const QString& userId, const QString& avatarUrl)
     auto* reply = makeRequest("PUT", path, reqBody);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) return;
+        const QByteArray data = reply->readAll();
+        if (reply->error() != QNetworkReply::NoError) {
+            // Was dropped: the upload succeeded, the profile write was
+            // refused, and the user saw nothing at all.
+            emit avatarUrlUpdateFailed(bsfchat::net::replyFailureText(reply, data));
+            return;
+        }
         emit avatarUrlUpdated();
     });
 }
@@ -2056,9 +2062,11 @@ void MatrixClient::moveChannel(const QString& roomId, const QString& categoryId)
     QByteArray body = QByteArray::fromStdString(content.dump());
 
     auto* reply = makeRequest("PUT", path, body);
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, roomId]() {
         reply->deleteLater();
+        const QByteArray data = reply->readAll();
         if (reply->error() != QNetworkReply::NoError) {
+            emit channelMoveFailed(roomId, bsfchat::net::replyFailureText(reply, data));
             return;
         }
         emit channelMoved();
@@ -2106,7 +2114,10 @@ void MatrixClient::setRoomState(const QString& roomId, const QString& eventType,
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, roomId, eventType, stateKey]() {
         reply->deleteLater();
-        if (reply->error() == QNetworkReply::NoError) return;
+        if (reply->error() == QNetworkReply::NoError) {
+            emit stateEventSent(roomId, eventType, stateKey);
+            return;
+        }
 
         // Decode the HTTP status + Matrix error body so the caller can show
         // a toast instead of silently swallowing a 403/500. Without this,
@@ -2257,7 +2268,8 @@ void MatrixClient::inviteUser(const QString& roomId, const QString& userId)
     });
 }
 
-void MatrixClient::kickUser(const QString& roomId, const QString& userId, const QString& reason)
+void MatrixClient::kickUser(const QString& roomId, const QString& userId, const QString& reason,
+                        const QString& requestId)
 {
     QString path = QString::fromUtf8(bsfchat::api_path::kRoomPrefix)
                    + QUrl::toPercentEncoding(roomId) + "/kick";
@@ -2265,10 +2277,11 @@ void MatrixClient::kickUser(const QString& roomId, const QString& userId, const 
     if (!reason.isEmpty()) body["reason"] = reason;
     QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
     auto* reply = makeRequest("POST", path, payload);
-    connect(reply, &QNetworkReply::finished, this, [reply]() { reply->deleteLater(); });
+    connectModerationReply(reply, requestId, roomId);
 }
 
-void MatrixClient::banUser(const QString& roomId, const QString& userId, const QString& reason)
+void MatrixClient::banUser(const QString& roomId, const QString& userId, const QString& reason,
+                        const QString& requestId)
 {
     QString path = QString::fromUtf8(bsfchat::api_path::kRoomPrefix)
                    + QUrl::toPercentEncoding(roomId) + "/ban";
@@ -2276,17 +2289,55 @@ void MatrixClient::banUser(const QString& roomId, const QString& userId, const Q
     if (!reason.isEmpty()) body["reason"] = reason;
     QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
     auto* reply = makeRequest("POST", path, payload);
-    connect(reply, &QNetworkReply::finished, this, [reply]() { reply->deleteLater(); });
+    connectModerationReply(reply, requestId, roomId);
 }
 
-void MatrixClient::unbanUser(const QString& roomId, const QString& userId)
+void MatrixClient::unbanUser(const QString& roomId, const QString& userId,
+                             const QString& requestId)
 {
     QString path = QString::fromUtf8(bsfchat::api_path::kRoomPrefix)
                    + QUrl::toPercentEncoding(roomId) + "/unban";
     QJsonObject body{{"user_id", userId}};
     QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
     auto* reply = makeRequest("POST", path, payload);
-    connect(reply, &QNetworkReply::finished, this, [reply]() { reply->deleteLater(); });
+    connectModerationReply(reply, requestId, roomId);
+}
+
+void MatrixClient::getServerBans(const QString& after)
+{
+    QString path = QString::fromUtf8(bsfchat::api_path::kServerBans)
+                   + QStringLiteral("?limit=")
+                   + QString::number(bsfchat::limits::kMaxServerBanLimit);
+    if (!after.isEmpty()) path += QStringLiteral("&after=") + QUrl::toPercentEncoding(after);
+    auto* reply = makeRequest("GET", path);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        const QByteArray data = reply->readAll();
+        if (reply->error() != QNetworkReply::NoError) {
+            emit serverBansFailed(
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(),
+                bsfchat::net::replyFailureText(reply, data));
+            return;
+        }
+        const QJsonObject o = QJsonDocument::fromJson(data).object();
+        emit serverBansPage(o.value(QStringLiteral("bans")).toArray(),
+                            o.value(QStringLiteral("next_from")).toString());
+    });
+}
+
+void MatrixClient::connectModerationReply(QNetworkReply* reply, const QString& requestId,
+                                          const QString& roomId)
+{
+    connect(reply, &QNetworkReply::finished, this, [this, reply, requestId, roomId]() {
+        reply->deleteLater();
+        const QByteArray data = reply->readAll();
+        if (reply->error() != QNetworkReply::NoError) {
+            emit moderationReplied(requestId, roomId, false,
+                                   bsfchat::net::replyFailureText(reply, data));
+            return;
+        }
+        emit moderationReplied(requestId, roomId, true, QString());
+    });
 }
 
 void MatrixClient::previewUrl(const QString& url)

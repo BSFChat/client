@@ -459,18 +459,26 @@ public:
                      const QString& eventId, const QString& reason = {});
     // Add `userId` to `roomId` — POST /rooms/{roomId}/invite.
     //
-    // Unlike kick/ban/unban below, which are fire-and-forget, this one reports
-    // back: it is a construction, not a moderation act, and the person who
+    // This one reports back (as kick/ban/unban below now do too): the person who
     // asked for it is sitting in front of a dialog waiting to find out whether
     // it worked. The reply comes back as inviteSucceeded / inviteFailed, both
     // of which echo the user id so a reply that lands after the field was
     // retyped is still attributed to the right target.
     void inviteUser(const QString& roomId, const QString& userId);
-    void kickUser(const QString& roomId, const QString& userId, const QString& reason = {});
-    void banUser(const QString& roomId, const QString& userId, const QString& reason = {});
+    // Each reports its outcome on moderationReplied, tagged with `requestId`
+    // (they used to be fire-and-forget, so a refused kick or ban looked like
+    // one that worked).
+    void kickUser(const QString& roomId, const QString& userId, const QString& reason = {},
+                  const QString& requestId = {});
+    void banUser(const QString& roomId, const QString& userId, const QString& reason = {},
+                 const QString& requestId = {});
     // Reverses a ban on `userId` in `roomId`. The user goes back to "leave"
     // state and can be re-invited / rejoin like anyone else.
-    void unbanUser(const QString& roomId, const QString& userId);
+    void unbanUser(const QString& roomId, const QString& userId,
+                   const QString& requestId = {});
+    // GET the server-wide ban list (bsfchat/server_bans), one page. `after` is
+    // the previous page's next_from. Answers on serverBansPage/serverBansFailed.
+    void getServerBans(const QString& after = {});
 
     // Voice
     // `deviceId` goes into the m.call.member row, which is how a client
@@ -787,9 +795,20 @@ signals:
     // message decoded from the response body (or Qt's network error).
     void stateEventError(const QString& roomId, const QString& eventType,
                          const QString& stateKey, int status, const QString& error);
+    // The same PUT was accepted. Lets a caller that applied a write locally
+    // know it may stop waiting for the outcome.
+    void stateEventSent(const QString& roomId, const QString& eventType,
+                        const QString& stateKey);
 
     void categoryRoomCreated(const QString& roomId);
     void channelMoved();
+    void channelMoveFailed(const QString& roomId, const QString& error);
+    void serverBansPage(const QJsonArray& bans, const QString& nextFrom);
+    // `status` 404 means the server predates the endpoint.
+    void serverBansFailed(int status, const QString& error);
+    // The answer to one kick/ban/unban request. `error` is empty when ok.
+    void moderationReplied(const QString& requestId, const QString& roomId, bool ok,
+                           const QString& error);
     void channelOrderSet();
     void channelOrderFailed(const QString& roomId, const QString& error);
     void displayNameUpdateFailed(const QString& error);
@@ -797,6 +816,7 @@ signals:
     void roomStateResult(const QString& roomId, const QString& eventType, const QJsonObject& content);
     void displayNameUpdated();
     void avatarUrlUpdated();
+    void avatarUrlUpdateFailed(const QString& error);
 
     void loginFlowsResult(const QJsonArray& flows);
 
@@ -823,6 +843,8 @@ private:
     int m_maxFormattedBytes = static_cast<int>(bsfchat::limits::kMaxFormattedBodyBytes);
     qint64 m_maxUploadBytes = bsfchat::client::share::kDefaultMaxUploadBytes;
 
+    void connectModerationReply(QNetworkReply* reply, const QString& requestId,
+                                const QString& roomId);
     QNetworkReply* makeRequest(const QString& method, const QString& path,
                                 const QByteArray& body = {});
     QUrl buildUrl(const QString& path) const;

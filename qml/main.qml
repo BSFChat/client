@@ -706,6 +706,7 @@ ApplicationWindow {
                 case "channel-override": msg = "Couldn't save channel permissions"; break;
                 case "channel-settings": msg = "Couldn't update channel settings"; break;
                 case "server-roles":    msg = "Couldn't save server roles"; break;
+                case "screen-share":    msg = "Couldn't save the screen-share caps"; break;
                 case "pin":             msg = "Couldn't pin or unpin that message"; break;
                 default:                msg = "Save failed";
             }
