@@ -3701,6 +3701,32 @@ private slots:
                      "PlainToolTip):\n  ") + offenders.join(QStringLiteral("\n  "))));
     }
 
+    // Role colours go to the server inside updateServerRoles(QJsonArray). A
+    // QML `color` value converts to a JSON object there, the server answers
+    // "color must be a string", and Add role failed every time. Every colour
+    // property that can seed a role write must be a string.
+    void roleColoursWrittenToTheServerAreStrings()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ServerSettings.qml")));
+        static const QRegularExpression colorTyped(
+            QStringLiteral(R"(property\s+color\s+(defaultRoleColor|roleScratchColor)\b)"));
+        QVERIFY2(!colorTyped.match(src).hasMatch(),
+                 "a role colour property is typed `color`; it serialises as an object");
+        QVERIFY(src.contains(QLatin1String("property string defaultRoleColor")));
+    }
+
+    // One failed admin write, one message: with Server Settings open its
+    // inline banner reports it, and the global toast in main.qml stands down.
+    void aFailedAdminWriteIsReportedOnce()
+    {
+        const QString shell = withoutComments(readQml(QStringLiteral("/main.qml")));
+        const QString handler = blockBody(shell, QStringLiteral(R"(function\s+onStateWriteFailed\b[^{]*\{)"));
+        QVERIFY2(handler.contains(QLatin1String("serverSettingsShowsWriteErrors")),
+                 "main.qml's stateWriteFailed toast does not defer to the Server Settings banner");
+        const QString settings = withoutComments(readQml(QStringLiteral("/components/ServerSettings.qml")));
+        QVERIFY(settings.contains(QLatin1String("serverSettingsShowsWriteErrors = visible")));
+    }
+
 private:
     // The text between the braces of the first block whose opening matches
     // `opener` (which must end at that block's `{`). Null when there is none.

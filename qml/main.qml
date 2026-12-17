@@ -7,6 +7,9 @@ import "js/WindowGeometry.js" as WindowGeometry
 
 ApplicationWindow {
     id: root
+    // Set by ServerSettings while it is open: its inline banner reports
+    // stateWriteFailed then, so the global toast below does not repeat it.
+    property bool serverSettingsShowsWriteErrors: false
     // Window geometry is restored from settings in Component.onCompleted.
     // These values are the first-run defaults only — negative persisted
     // coords fall back to here.
@@ -691,7 +694,9 @@ ApplicationWindow {
         function onStateWriteFailed(kind, status, error) {
             // ServerSettings has its own inline banner for the cases
             // where a setting dialog is open. Show a toast for the
-            // "someone clicked Save then wandered away" case, too.
+            // "someone clicked Save then wandered away" case, too —
+            // but only then: with the dialog open, both fired.
+            if (root.serverSettingsShowsWriteErrors) return;
             var msg;
             switch (kind) {
                 case "role-assign":     msg = "Couldn't save role assignments"; break;

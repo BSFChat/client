@@ -199,7 +199,11 @@ Popup {
     // Theme.accent would persist one user's local accent as a shared value.
     // They are named here only so the hex stops being a magic number repeated
     // at the two places a role's colour can come into being.
-    readonly property color defaultRoleColor: "#36d6c7"   // Designer cyan
+    // A plain string, not a `color`: the role list is written through
+    // updateServerRoles(QJsonArray), and a QML color converts to a JSON
+    // OBJECT there, which the server refuses ("color must be a string") —
+    // so Add role always failed.
+    readonly property string defaultRoleColor: "#36d6c7"   // Designer cyan
     // Swatches offered in the role editor: the four Designer accents first,
     // then a wider gamut of classic chat role colours.
     readonly property var roleColorSwatches: [
@@ -356,9 +360,17 @@ Popup {
         interval: 5000
         onTriggered: serverSettingsPopup._toastMessage = ""
     }
+    // While this popup is open its banner is the error surface; main.qml's
+    // global toast stands down so one failure is not reported twice.
+    onVisibleChanged: {
+        var w = contentItem ? contentItem.Window.window : null;
+        if (w && w.serverSettingsShowsWriteErrors !== undefined)
+            w.serverSettingsShowsWriteErrors = visible;
+    }
     Connections {
         target: serverManager.activeServer
         function onStateWriteFailed(kind, status, error) {
+            if (!serverSettingsPopup.visible) return;
             var prefix;
             switch (kind) {
                 case "role-assign":
