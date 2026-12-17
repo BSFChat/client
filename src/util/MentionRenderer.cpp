@@ -240,7 +240,8 @@ QString canonicaliseUserAnchors(const QString& html,
 {
     static const QRegularExpression re(
         QStringLiteral("<a\\b[^>]*href=\"bsfchat://user/([^\"]*)\"[^>]*>(.*?)</a>"),
-        QRegularExpression::CaseInsensitiveOption);
+        QRegularExpression::CaseInsensitiveOption
+            | QRegularExpression::DotMatchesEverythingOption);
     if (!html.contains(QStringLiteral("bsfchat://user/"), Qt::CaseInsensitive))
         return html;
 
@@ -291,9 +292,13 @@ QString renderMentions(const QString& html,
                        const QVector<RoleMentionTarget>& roleTargets)
 {
     if (html.isEmpty()) return html;
-    if (targets.isEmpty() && roleTargets.isEmpty() && !roomMention) return html;
 
+    // Always, even with no targets at all: a bsfchat://user/ anchor the
+    // sender wrote must never keep the label they chose for it. Returning
+    // early here let a message with no m.mentions show a link to @mallory
+    // reading "@Admin".
     const QString normalised = canonicaliseUserAnchors(html, targets);
+    if (targets.isEmpty() && roleTargets.isEmpty() && !roomMention) return normalised;
     const QVector<Needle> needles = buildNeedles(targets, roomMention, roleTargets);
     if (needles.isEmpty()) return normalised;
 
