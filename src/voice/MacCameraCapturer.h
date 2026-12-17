@@ -43,7 +43,8 @@ public:
 
     // Start capture from device at `index` in availableCameras(), or
     // default device if negative. Idempotent if already running.
-    void start(int index = -1);
+    // `maxWidth` picks the capture size (CameraCapturePreset.h).
+    void start(int index, int maxWidth);
     void stop();
     bool isActive() const { return m_active; }
 
