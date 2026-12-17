@@ -54,6 +54,7 @@
 #include <QDateTime>
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <limits>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -219,6 +220,11 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     // The server's real upload ceiling when it says; otherwise its default.
     connect(m_client, &MatrixClient::serverLimitsChanged,
             this, &ServerConnection::maxMessageBytesChanged);
+    // Feeds canCreatePrivateChannel, read through permissionsGeneration.
+    connect(m_client, &MatrixClient::serverFeaturesChanged, this, [this]() {
+        ++m_permissionsGeneration;
+        emit permissionsChanged();
+    });
     connect(m_client, &MatrixClient::mediaConfigResult, this, [this](qint64 bytes) {
         const qint64 next = bytes > 0 ? bytes : bsfchat::client::share::kDefaultMaxUploadBytes;
         if (next == m_maxUploadBytes) return;
@@ -610,6 +616,22 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     connect(m_client, &MatrixClient::stateEventError, this,
             [this](const QString& roomId, const QString& eventType,
                    const QString& stateKey, int status, const QString& error) {
+        // The old-server half of a private channel create: the channel exists
+        // and is public, and the override that would hide it was refused.
+        // Leaving it up is how a "private" channel ended up visible to all,
+        // so it goes, and the user is told in one message why.
+        if (eventType == QString::fromUtf8(bsfchat::event_type::kChannelPermissions)
+            && stateKey == QStringLiteral("role:everyone")
+            && m_privateChannelFallbacks.remove(roomId)) {
+            deleteChannel(roomId);
+            emitFeedback(tr("Couldn't make the channel private (%1), so it was deleted "
+                            "rather than left visible to everyone. Making a private "
+                            "channel on this server needs Manage Roles.")
+                             .arg(status == 403 ? tr("not allowed")
+                                                : (error.isEmpty() ? tr("HTTP %1").arg(status) : error)),
+                         QStringLiteral("error"));
+            return;
+        }
         QString key = eventType + QStringLiteral("|") + stateKey;
         if (auto it = m_pendingStateUndo.find(key); it != m_pendingStateUndo.end()) {
             auto undo = std::move(it.value());
@@ -651,6 +673,9 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     });
     connect(m_client, &MatrixClient::stateEventSent, this,
             [this](const QString& roomId, const QString& eventType, const QString& stateKey) {
+        if (eventType == QString::fromUtf8(bsfchat::event_type::kChannelPermissions)
+            && stateKey == QStringLiteral("role:everyone"))
+            m_privateChannelFallbacks.remove(roomId);
         finishPendingWrite(pendingWriteKey(eventType, stateKey, roomId), true);
     });
 
@@ -4310,26 +4335,39 @@ void ServerConnection::createChannelInCategory(const QString& name, const QStrin
         m_client->createChannelInCategory(requestId, name, categoryId, isVoice);
         return;
     }
-    // Once the server hands us THIS channel's room id, apply @everyone DENY
-    // VIEW_CHANNEL so it is invisible to non-admin roles by default. Admins
-    // still see it because ADMINISTRATOR short-circuits to all flags.
+    // Asked of the server in the create itself ("bsfchat.private"): a current
+    // server writes the @everyone DENY VIEW_CHANNEL override before anyone
+    // but us can see the room, and says so in its reply.
     //
-    // This used to hook "the very next createRoomSuccess" and only
-    // disconnect inside the success branch. If the create failed the hook
-    // stayed armed, so the NEXT channel the admin made — a public one —
-    // silently got everyone-DENY-VIEW and was invisible to the whole server
-    // with nothing in the UI to explain it. Worse, createRoomSuccess is
-    // connection-wide, so starting a DM while a private create was in flight
-    // applied the deny to the DM room instead.
+    // An older server ignores the key and creates the channel public, so the
+    // override is applied here as a second request — which needs
+    // MANAGE_ROLES, and used to leave the channel public when it failed. If
+    // it fails now the channel is deleted and the user is told why
+    // (m_privateChannelFallbacks, handled in the stateEventError hook).
+    //
+    // The hook is tied to THIS request's token, not "the next
+    // createRoomSuccess": that once applied the deny to the next public
+    // channel after a failed create, or to a DM started meanwhile.
+    const auto serverMadePrivate = std::make_shared<bool>(false);
+    auto madePrivate = connect(m_client, &MatrixClient::createRoomMadePrivate, this,
+                               [requestId, serverMadePrivate](const QString& id) {
+        if (id == requestId) *serverMadePrivate = true;
+    });
     bsfchat::net::awaitTokenedReply(
         m_client, this, requestId,
         &MatrixClient::createRoomSuccess, &MatrixClient::createRoomError,
-        [this](const QString& roomId) {
+        [this, madePrivate, serverMadePrivate](const QString& roomId) {
+            disconnect(madePrivate);
+            if (*serverMadePrivate) return;
+            m_privateChannelFallbacks.insert(roomId);
             m_client->setChannelPermission(roomId, "role:everyone",
                 /*allow=*/0, /*deny=*/0x0001 /*VIEW_CHANNEL*/);
         },
-        [this](const QString& error) { emitFeedback(error, QStringLiteral("error")); });
-    m_client->createChannelInCategory(requestId, name, categoryId, isVoice);
+        [this, madePrivate](const QString& error) {
+            disconnect(madePrivate);
+            emitFeedback(error, QStringLiteral("error"));
+        });
+    m_client->createChannelInCategory(requestId, name, categoryId, isVoice, true);
 }
 
 void ServerConnection::moveChannelToCategory(const QString& roomId, const QString& categoryId)
@@ -5927,6 +5965,14 @@ bool ServerConnection::canManageChannel(const QString& roomId) const {
 }
 bool ServerConnection::canManageRoles(const QString& roomId) const {
     return (myPermissions(roomId) & 0x40ULL) != 0; // MANAGE_ROLES
+}
+bool ServerConnection::canCreatePrivateChannel() const {
+    // A server that hides the channel itself needs nothing beyond what
+    // creating it needs. An older one (or one that does not say) takes a
+    // second write, the @everyone override, which needs MANAGE_ROLES — and a
+    // refused one deletes the channel again, so do not offer it.
+    if (m_client->serverCreatesPrivateChannels()) return true;
+    return canManageRoles(QString());
 }
 bool ServerConnection::canAssignRole(const QString& roleId) const {
     if ((myPermissions(QString()) & bsfchat::permission::kAdministrator) != 0) return true;

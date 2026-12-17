@@ -3715,6 +3715,95 @@ private slots:
         QVERIFY(src.contains(QLatin1String("property string defaultRoleColor")));
     }
 
+    // Enter in a field must not do what its disabled Save button refuses:
+    // ChannelSettings' name field sent an empty channel name on Enter.
+    void enterNeverBypassesADisabledSaveButton()
+    {
+        static const QRegularExpression bare(QStringLiteral(
+            R"(Keys\.on(?:Return|Enter)Pressed\s*:\s*(\w+)\.clicked\(\))"));
+        QStringList offenders;
+        for (const QString& path : filesUnder(QStringLiteral(BSFCHAT_QML_DIR),
+                                              QStringLiteral("*.qml"))) {
+            const QString src = withoutComments(readAll(path));
+            for (auto it = bare.globalMatch(src); it.hasNext();) {
+                const auto m = it.next();
+                const QString btn = m.captured(1);
+                // Only a button that can be disabled needs the guard.
+                if (src.contains(QRegularExpression(
+                        QStringLiteral(R"(id\s*:\s*)") + btn
+                        + QStringLiteral(R"(\s*\n\s*enabled\s*:)"))))
+                    offenders << QFileInfo(path).fileName() + QStringLiteral(": ") + btn;
+            }
+        }
+        QVERIFY2(offenders.isEmpty(),
+                 qPrintable(QStringLiteral("Enter clicks a button that can be disabled "
+                                           "without checking `enabled`: ")
+                            + offenders.join(QStringLiteral(", "))));
+    }
+
+    // The server evaluates ADD_REACTIONS (0x4000) per channel, so the override
+    // grid must offer it.
+    void channelOverridesOfferAddReactions()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ChannelSettings.qml")));
+        QVERIFY2(src.contains(QRegularExpression(QStringLiteral(R"(flag\s*:\s*0x4000)"))),
+                 "ChannelSettings has no Add reactions override");
+    }
+
+    // The slowmode box must re-read the stored value whenever it may be
+    // showing something else: on open, on a different channel, and when a
+    // write is refused. It did so only on creation and on a sync bump.
+    void slowmodeResyncsOnOpenChannelChangeAndRefusal()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ChannelSettings.qml")));
+        const qsizetype at = src.indexOf(QLatin1String("id: slowmodeCombo"));
+        QVERIFY(at >= 0);
+        const QString combo = src.mid(at, 4000);
+        for (const char* h : {"function onAboutToShow()", "function onRoomIdChanged()",
+                              "function onStateWriteFailed("})
+            QVERIFY2(combo.contains(QLatin1String(h)), h);
+        // A stored value outside the presets gets a row of its own.
+        QVERIFY(combo.contains(QLatin1String("_customLabel(")));
+    }
+
+    // Deleting a role takes it off every member; it is confirmed first.
+    void deletingARoleIsConfirmed()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ServerSettings.qml")));
+        const qsizetype btn = src.indexOf(QLatin1String("id: roleDeleteBtn"));
+        QVERIFY(btn >= 0);
+        const qsizetype click = src.indexOf(QLatin1String("onClicked:"), btn);
+        const QString handler = src.mid(click, 600);
+        QVERIFY2(handler.contains(QLatin1String("deleteRoleConfirm.open()")),
+                 "Delete role acts without a confirmation");
+        QVERIFY2(!handler.contains(QLatin1String("updateServerRoles")),
+                 "Delete role writes the role list straight from the button");
+        QVERIFY(src.contains(QRegularExpression(
+            QStringLiteral(R"(ConfirmDialog\s*\{\s*id\s*:\s*deleteRoleConfirm)"))));
+    }
+
+    // The server checks the screen-share caps at SERVER scope; a per-channel
+    // grant on the active channel must not unlock the editor.
+    void screenShareCapsAreGatedAtServerScope()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ServerSettings.qml")));
+        const QString gate = blockBody(
+            src, QStringLiteral(R"(readonly\s+property\s+bool\s+policyEditorEnabled\s*:\s*\{)"));
+        QVERIFY(!gate.isEmpty());
+        QVERIFY(gate.contains(QLatin1String("canManageChannel(\"\")")));
+        QVERIFY2(!gate.contains(QLatin1String("activeRoomId")),
+                 "the screen-share editor is gated on the active channel");
+    }
+
+    // On a server that does not hide a private channel itself, making one
+    // needs MANAGE_ROLES; the create prompt must not offer it otherwise.
+    void thePrivateChannelSwitchFollowsWhatTheServerAllows()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ChannelList.qml")));
+        QVERIFY(src.contains(QLatin1String("canCreatePrivateChannel()")));
+        QVERIFY(src.contains(QLatin1String("enabled: createPrompt.canMakePrivate")));
+    }
+
     // One failed admin write, one message: with Server Settings open its
     // inline banner reports it, and the global toast in main.qml stands down.
     void aFailedAdminWriteIsReportedOnce()

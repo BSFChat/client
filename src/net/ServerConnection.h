@@ -827,6 +827,8 @@ public:
     Q_INVOKABLE bool canEmbed(const QString& roomId) const;
     Q_INVOKABLE bool canManageChannel(const QString& roomId) const;
     Q_INVOKABLE bool canManageRoles(const QString& roomId) const;
+    // Whether the "Private channel" switch of the create prompt may be offered.
+    Q_INVOKABLE bool canCreatePrivateChannel() const;
     // Whether the server will let us hand out `roleId` (may_assign_roles):
     // administrators any role; others only roles ranked below their own
     // highest non-self-assignable role. The popup offers just those.
@@ -2058,6 +2060,9 @@ private:
         std::function<void(const QJsonObject&, qint64)> restore;
     };
     QHash<QString, PendingWrite> m_pendingWrites;
+    // Channels created "private" on a server that did not hide them itself,
+    // whose @everyone override write is still out (see createChannelInCategory).
+    QSet<QString> m_privateChannelFallbacks;
     static QString pendingWriteKey(const QString& eventType, const QString& stateKey,
                                    const QString& roomId);
     void beginPendingWrite(const QString& key, const QJsonObject& current, qint64 currentTs,

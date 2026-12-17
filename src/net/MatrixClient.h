@@ -237,6 +237,10 @@ public:
     // The largest file the server takes (m.upload.size). A message longer than
     // a message is sent as a file only up to this size.
     qint64 maxUploadBytes() const { return m_maxUploadBytes; }
+    // Whether /versions advertises unstable_features["bsfchat.private_channels"]:
+    // the server hides a channel created with "bsfchat.private" itself, so
+    // making one needs no MANAGE_ROLES. Learned by getServerLimits.
+    bool serverCreatesPrivateChannels() const { return m_serverCreatesPrivateChannels; }
     // Empty when `content` (an m.room.message) fits both ceilings; otherwise a
     // sentence a person can act on: what is too big, by how much, and what
     // the server takes. Checked before the PUT so an oversize send is refused
@@ -514,11 +518,15 @@ public:
     // Categories & Channels
     void createCategoryRoom(const QString& name);
     // Create a text or voice channel. Channels are always created public so
-    // they auto-join to everyone — privacy is later enforced by a per-channel
-    // @everyone DENY VIEW_CHANNEL override, applied separately by the caller
-    // listening on createRoomSuccess.
+    // they auto-join to everyone — privacy is enforced by a per-channel
+    // @everyone DENY VIEW_CHANNEL override. With `makePrivate` the request asks
+    // the server to write that override before anyone can see the room
+    // ("bsfchat.private": true); a server that did so says so in its reply,
+    // reported as createRoomMadePrivate just before createRoomSuccess. An older
+    // server ignores the key and the caller has to apply the override itself.
     void createChannelInCategory(const QString& requestId, const QString& name,
-                                 const QString& categoryId, bool isVoice = false);
+                                 const QString& categoryId, bool isVoice = false,
+                                 bool makePrivate = false);
     void moveChannel(const QString& roomId, const QString& categoryId);
     void setChannelOrder(const QString& roomId, int order);
     void setRoomState(const QString& roomId, const QString& eventType, const QString& stateKey, const QByteArray& content);
@@ -540,6 +548,7 @@ signals:
     // accepted.
     void redactSucceeded(const QString& requestId, const QString& eventId);
     void redactFailed(const QString& requestId, const QString& error);
+    void createRoomMadePrivate(const QString& requestId);
     void createRoomSuccess(const QString& requestId, const QString& roomId);
     void createRoomError(const QString& requestId, const QString& error);
 
@@ -627,6 +636,7 @@ signals:
     void mediaConfigResult(qint64 maxUploadBytes);
     // The server's send ceilings changed (see getServerLimits).
     void serverLimitsChanged();
+    void serverFeaturesChanged();
 
     void voiceJoined(const QString& roomId, const QJsonArray& members);
     // Same reply, with the server's session token for this membership.
@@ -840,6 +850,7 @@ signals:
 private:
     // Protocol defaults until the server says otherwise.
     int m_maxBodyBytes = static_cast<int>(bsfchat::limits::kMaxMessageBodyBytes);
+    bool m_serverCreatesPrivateChannels = false;
     int m_maxFormattedBytes = static_cast<int>(bsfchat::limits::kMaxFormattedBodyBytes);
     qint64 m_maxUploadBytes = bsfchat::client::share::kDefaultMaxUploadBytes;
 

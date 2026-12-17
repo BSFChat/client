@@ -1007,6 +1007,18 @@ void MatrixClient::getServerLimits()
         const auto data = reply->readAll();
         if (reply->error() != QNetworkReply::NoError) return;
         const auto j = json::parse(data.toStdString(), nullptr, false);
+        if (j.is_object()) {
+            bool privateChannels = false;
+            const auto f = j.find("unstable_features");
+            if (f != j.end() && f->is_object()) {
+                const auto p = f->find("bsfchat.private_channels");
+                privateChannels = p != f->end() && p->is_boolean() && p->get<bool>();
+            }
+            if (privateChannels != m_serverCreatesPrivateChannels) {
+                m_serverCreatesPrivateChannels = privateChannels;
+                emit serverFeaturesChanged();
+            }
+        }
         if (!j.is_object() || !j.contains("bsfchat.limits")) return;
         const auto& lim = j["bsfchat.limits"];
 
@@ -2018,7 +2030,8 @@ void MatrixClient::createCategoryRoom(const QString& name)
 }
 
 void MatrixClient::createChannelInCategory(const QString& requestId, const QString& name,
-                                           const QString& categoryId, bool isVoice)
+                                           const QString& categoryId, bool isVoice,
+                                           bool makePrivate)
 {
     json content;
     content["name"] = name.toStdString();
@@ -2030,6 +2043,9 @@ void MatrixClient::createChannelInCategory(const QString& requestId, const QStri
     }
     if (isVoice) {
         content["voice"] = true;
+    }
+    if (makePrivate) {
+        content["bsfchat.private"] = true;
     }
     QByteArray body = QByteArray::fromStdString(content.dump());
 
@@ -2045,6 +2061,11 @@ void MatrixClient::createChannelInCategory(const QString& requestId, const QStri
             auto j = json::parse(data.toStdString());
             bsfchat::CreateRoomResponse resp;
             bsfchat::from_json(j, resp);
+            if (j.is_object()) {
+                const auto p = j.find("bsfchat.private");
+                if (p != j.end() && p->is_boolean() && p->get<bool>())
+                    emit createRoomMadePrivate(requestId);
+            }
             emit createRoomSuccess(requestId, QString::fromStdString(resp.room_id));
         } catch (const std::exception& e) {
             emit createRoomError(requestId, QString::fromStdString(e.what()));
