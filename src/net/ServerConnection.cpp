@@ -7007,19 +7007,6 @@ QVariantList ServerConnection::buildServerMembers() const {
         }
     }
 
-    for (const auto& v : m_serverBans) {
-        const QJsonObject b = v.toObject();
-        const QString uid = b.value(QStringLiteral("user_id")).toString();
-        if (uid.isEmpty()) continue;
-        Agg& a = byUser[uid];
-        if (a.displayName.isEmpty()) {
-            a.displayName = m_userDisplayNames.value(uid);
-            if (a.displayName.isEmpty())
-                a.displayName = b.value(QStringLiteral("display_name")).toString();
-        }
-        if (a.reason.isEmpty()) a.reason = b.value(QStringLiteral("reason")).toString();
-    }
-
     QVariantList out;
     for (auto it = byUser.constBegin(); it != byUser.constEnd(); ++it) {
         QVariantMap row;
