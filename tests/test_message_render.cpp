@@ -261,7 +261,10 @@ private slots:
         QTest::newRow("one line") << "m.text" << "just some words" << true;
         QTest::newRow("multi line") << "m.text" << "one\ntwo\nthree" << true;
         QTest::newRow("literal markup") << "m.text" << "<b>x</b> & \"q\"" << true;
-        QTest::newRow("bare url") << "m.text" << "see https://example.com/x" << true;
+        // A bare URL is a link now (it used to be dead text, which is what
+        // this row encoded), so the row is rich — for a notice too.
+        QTest::newRow("bare url") << "m.text" << "see https://example.com/x" << false;
+        QTest::newRow("notice url") << "m.notice" << "see https://example.com/x" << false;
         QTest::newRow("bold") << "m.text" << "this is **bold**" << false;
         QTest::newRow("italic") << "m.text" << "an *aside*" << false;
         QTest::newRow("code") << "m.text" << "run `ls`" << false;
