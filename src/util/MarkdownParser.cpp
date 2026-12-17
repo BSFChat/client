@@ -106,7 +106,18 @@ bool looksLikeNumberOrColour(const QString& name)
             allHex = false;
     }
     // "#12" is an issue number and "#fff" / "#5865f2" a colour, not channels.
-    return allDigits || (allHex && (name.size() == 3 || name.size() == 6));
+    // A run of hex LETTERS is only a colour when it repeats one letter
+    // ("#fff", "#aaaaaa"): "#bad", "#ace" and "#decade" are words, and plausible
+    // channel names, so they still link.
+    if (allDigits) return true;
+    if (!allHex || (name.size() != 3 && name.size() != 6)) return false;
+    bool hasDigit = false;
+    bool oneChar = true;
+    for (const QChar c : name) {
+        if (c.isDigit()) hasDigit = true;
+        if (c.toLower() != name.at(0).toLower()) oneChar = false;
+    }
+    return hasDigit || oneChar;
 }
 
 } // namespace

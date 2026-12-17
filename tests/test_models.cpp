@@ -4416,6 +4416,12 @@ private slots:
     {
         const QString nums = MarkdownParser::toHtml("issue #12 colour #fff and #5865f2");
         QVERIFY2(!nums.contains("bsfchat://channel"), qPrintable(nums));
+        // Hex-letter words are channel names, not colours.
+        for (const char* w : {"bad", "ace", "decade", "facade"}) {
+            const QString out = MarkdownParser::toHtml(QStringLiteral("see #%1").arg(QLatin1String(w)));
+            QVERIFY2(out.contains(QStringLiteral("bsfchat://channel/%1\"").arg(QLatin1String(w))),
+                     qPrintable(out));
+        }
         const QString fr = MarkdownParser::toHtml(QString::fromUtf8("see #général now"));
         QVERIFY2(fr.contains(QString::fromUtf8("bsfchat://channel/général\"")), qPrintable(fr));
         QVERIFY(MarkdownParser::toHtml("join #dev-chat").contains("bsfchat://channel/dev-chat\""));
