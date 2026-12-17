@@ -2975,9 +2975,12 @@ void ServerConnection::jumpToRoomEvent(const QString& roomId, const QString& eve
     // Deferred exactly as the message-link path in ServerManager does it: the
     // room switch clears and repopulates the MessageModel, and MessageView has
     // to have processed those signals before the scroll request means anything.
-    if (!roomId.isEmpty() && roomId != m_activeRoomId) {
-        setActiveRoom(roomId);
-    }
+    //
+    // Called for the room already active too: setActiveRoom is a no-op for
+    // the room itself then, but it is what leaves the voice room's view, and
+    // a jump made from there (search, a link) otherwise scrolled a timeline
+    // nobody could see.
+    if (!roomId.isEmpty()) setActiveRoom(roomId);
     QMetaObject::invokeMethod(this, [this, eventId]() {
         emit scrollToEventRequested(eventId);
     }, Qt::QueuedConnection);

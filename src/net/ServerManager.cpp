@@ -1617,7 +1617,9 @@ void ServerManager::openPushTarget(const QString& roomId, const QString& eventId
     QPointer<ServerConnection> guard(conn);
     QMetaObject::invokeMethod(conn, [guard, roomId, eventId]() {
         if (!guard) return;
-        if (guard->activeRoomId() != roomId) guard->setActiveRoom(roomId);
+        // Unconditionally: for the room already active it only leaves the
+        // voice room's view, which is exactly what a tap on its message needs.
+        guard->setActiveRoom(roomId);
         if (eventId.isEmpty()) return;
         QMetaObject::invokeMethod(guard, [guard, eventId]() {
             if (guard) emit guard->scrollToEventRequested(eventId);
@@ -1698,8 +1700,9 @@ bool ServerManager::openMessageLink(const QString& link)
         // Deferred so MessageView can receive the scroll signal after any
         // room-switch signals have propagated.
         QMetaObject::invokeMethod(conn, [conn, roomId, eventId]() {
-            if (conn->activeRoomId() != roomId)
-                conn->setActiveRoom(roomId);
+            // Unconditionally, as in openPushTarget: same room, it only
+            // leaves the voice view the link was clicked from.
+            conn->setActiveRoom(roomId);
             QMetaObject::invokeMethod(conn, [conn, eventId]() {
                 emit conn->scrollToEventRequested(eventId);
             }, Qt::QueuedConnection);
