@@ -5054,6 +5054,45 @@ private slots:
         QVERIFY(ch.value(QStringLiteral("voiceMembers")).toList().isEmpty());
     }
 
+    // Equal sortOrders: the sidebar order must be a total order (name, then
+    // id), or std::sort's unstable path past 16 items reshuffles the list on
+    // every rebuild.
+    void testEqualSortOrdersSortByNameThenId()
+    {
+        RoomListModel model;
+        const QString cat = QStringLiteral("!cat:t");
+        model.ensureRoom(cat);
+        model.updateRoomType(cat, QStringLiteral("category"));
+        model.updateRoomName(cat, QStringLiteral("Cat"));
+        QStringList expected;
+        // Inserted in reverse so model order is not the answer.
+        for (int i = 29; i >= 0; --i) {
+            const QString id = QStringLiteral("!r%1:t").arg(i);
+            const QString name = QStringLiteral("chan-%1").arg(i, 2, 10, QLatin1Char('0'));
+            model.ensureRoom(id);
+            model.updateRoomName(id, name);
+            model.updateParentId(id, cat);
+            model.updateSortOrder(id, 0);
+        }
+        // Same name, different ids: the id decides.
+        model.ensureRoom(QStringLiteral("!zz:t"));
+        model.updateRoomName(QStringLiteral("!zz:t"), QStringLiteral("chan-00"));
+        model.updateParentId(QStringLiteral("!zz:t"), cat);
+        for (int i = 0; i < 30; ++i) {
+            const QString name = QStringLiteral("chan-%1").arg(i, 2, 10, QLatin1Char('0'));
+            expected << name;
+            if (i == 0) expected << name;
+        }
+        const auto groups = model.getCategoriesWithChannels();
+        QCOMPARE(groups.size(), 1);
+        const auto channels = groups[0].toMap().value(QStringLiteral("channels")).toList();
+        QStringList names;
+        for (const auto& c : channels) names << c.toMap().value("displayName").toString();
+        QCOMPARE(names, expected);
+        QCOMPARE(channels[0].toMap().value("roomId").toString(), QStringLiteral("!r0:t"));
+        QCOMPARE(channels[1].toMap().value("roomId").toString(), QStringLiteral("!zz:t"));
+    }
+
     // ── Last-opened channel per server (util/ChannelRestore.h) ───────────
     //
     // The defect: switching to a server showed "Pick a channel" instead of the
