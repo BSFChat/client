@@ -7,6 +7,11 @@ import "js/WindowGeometry.js" as WindowGeometry
 
 ApplicationWindow {
     id: root
+    // Set by ServerSettings while it is open: its inline banner reports
+    // stateWriteFailed then, so the global toast below does not repeat it.
+    property bool serverSettingsShowsWriteErrors: false
+    // Set by ChannelSettings while it is open; it covers that banner.
+    property bool channelSettingsOpen: false
     // Window geometry is restored from settings in Component.onCompleted.
     // These values are the first-run defaults only — negative persisted
     // coords fall back to here.
@@ -691,7 +696,9 @@ ApplicationWindow {
         function onStateWriteFailed(kind, status, error) {
             // ServerSettings has its own inline banner for the cases
             // where a setting dialog is open. Show a toast for the
-            // "someone clicked Save then wandered away" case, too.
+            // "someone clicked Save then wandered away" case, too —
+            // but only then: with the dialog open, both fired.
+            if (root.serverSettingsShowsWriteErrors && !root.channelSettingsOpen) return;
             var msg;
             switch (kind) {
                 case "role-assign":     msg = "Couldn't save role assignments"; break;
@@ -699,6 +706,7 @@ ApplicationWindow {
                 case "channel-override": msg = "Couldn't save channel permissions"; break;
                 case "channel-settings": msg = "Couldn't update channel settings"; break;
                 case "server-roles":    msg = "Couldn't save server roles"; break;
+                case "screen-share":    msg = "Couldn't save the screen-share caps"; break;
                 case "pin":             msg = "Couldn't pin or unpin that message"; break;
                 default:                msg = "Save failed";
             }

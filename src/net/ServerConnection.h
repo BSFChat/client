@@ -4,6 +4,7 @@
 #include <QElapsedTimer>
 #include <QHash>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QMap>
 #include <QObject>
 #include <QSet>
@@ -842,6 +843,8 @@ public:
     Q_INVOKABLE bool canEmbed(const QString& roomId) const;
     Q_INVOKABLE bool canManageChannel(const QString& roomId) const;
     Q_INVOKABLE bool canManageRoles(const QString& roomId) const;
+    // Whether the "Private channel" switch of the create prompt may be offered.
+    Q_INVOKABLE bool canCreatePrivateChannel() const;
     // Whether the server will let us hand out `roleId` (may_assign_roles):
     // administrators any role; others only roles ranked below their own
     // highest non-self-assignable role. The popup offers just those.
@@ -1020,6 +1023,9 @@ public:
     Q_INVOKABLE void kickFromServer(const QString& userId, const QString& reason = {});
     Q_INVOKABLE void banFromServer(const QString& userId, const QString& reason = {});
     Q_INVOKABLE void unbanFromServer(const QString& userId);
+    // Fetch the server's own ban list (merged into bannedMembers). Called when
+    // the Bans tab opens; a server without the endpoint is asked once.
+    Q_INVOKABLE void refreshServerBans();
 
     // Getter for the Q_PROPERTY declared above. Returns the snapshot last
     // published by refreshMemberSnapshots(). Entries:
@@ -1513,6 +1519,21 @@ private:
     // bsfchat::client::moderationRooms(); split out so the three moderation
     // entry points cannot drift on how "latest" is computed.
     QMap<QString, QString> membershipByRoom(const QString& userId) const;
+    // Kick/ban/unban, reported once per moderator action (see sendModeration).
+    enum class ModerationKind { Kick, Ban, Unban };
+    struct ModerationBatch {
+        ModerationKind kind = ModerationKind::Kick;
+        QString userId;
+        int total = 0;
+        int remaining = 0;
+        int failed = 0;
+        QString firstError;
+    };
+    QHash<QString, ModerationBatch> m_moderationBatches;
+    void sendModeration(ModerationKind kind, const QString& userId, const QStringList& rooms,
+                        const QString& reason);
+    void onModerationReplied(const QString& requestId, const QString& roomId, bool ok,
+                             const QString& error);
     // `userId`'s latest membership in ONE room ("join"/"invite"/"leave"/"ban",
     // or empty when no member event for them has ever been seen there).
     //
@@ -2015,6 +2036,15 @@ private:
     bool m_memberSnapshotsDirty = false;
     QVariantList buildServerMembers() const;
     QVariantList buildBannedMembers() const;
+    // Last complete answer from GET bsfchat/server_bans (see refreshServerBans).
+    QJsonArray m_serverBans;
+    QJsonArray m_serverBansAccum;
+    int m_serverBansPages = 0;
+    bool m_serverBansInFlight = false;
+    bool m_serverBansAgain = false;
+    bool m_serverBansUnsupported = false;
+    void onServerBansPage(const QJsonArray& bans, const QString& nextFrom);
+    void onServerBansFailed(int status, const QString& error);
     void refreshMemberSnapshots();
 
     // Build the QML-facing voice roster snapshot (display names + media
@@ -2060,12 +2090,54 @@ private:
     // QML re-binds to the rolled-back state.
     QMap<QString, std::function<void()>> m_pendingStateUndo;
 
+    // Whole-document admin writes that later edits build on (server roles,
+    // a channel override, server info, screen-share caps). Each of these is
+    // written WHOLE from the local copy, so the write applies the new copy
+    // locally at once: a second edit made before the first one's sync echo
+    // builds on the first instead of on the stale synced copy and silently
+    // undoing it (two quick "move down" clicks moved a role one step).
+    //
+    // While writes for a key are in flight, synced copies of that key are
+    // only recorded (`confirmed`), not shown — an echo of the FIRST of two
+    // writes would otherwise briefly put back the state the second replaced,
+    // and a third edit could build on that. When the last write in flight
+    // fails, `restore` puts the newest server copy back; when it succeeds
+    // the local copy already is what the server holds.
+    struct PendingWrite {
+        int inFlight = 0;
+        qint64 lastWriteMs = 0;
+        QJsonObject confirmed;
+        qint64 confirmedTs = 0;
+        std::function<void(const QJsonObject&, qint64)> restore;
+    };
+    QHash<QString, PendingWrite> m_pendingWrites;
+    // Channels created "private" on a server that did not hide them itself,
+    // whose @everyone override write is still out (see createChannelInCategory).
+    QSet<QString> m_privateChannelFallbacks;
+    static QString pendingWriteKey(const QString& eventType, const QString& stateKey,
+                                   const QString& roomId);
+    void beginPendingWrite(const QString& key, const QJsonObject& current, qint64 currentTs,
+                           std::function<void(const QJsonObject&, qint64)> restore);
+    // True when `content` was recorded against an in-flight write and must
+    // not be applied now.
+    bool deferToPendingWrite(const QString& key, const QJsonObject& content, qint64 originMs);
+    void finishPendingWrite(const QString& key, bool ok);
+
     // Helper: parse a JSON state event into typed caches. Each applier
     // takes the event's `originMs` (== origin_server_ts) so it can reject
     // stale replays — otherwise a sync that returns member.roles events
     // from multiple rooms can land in arbitrary order and the "newer" event
     // loses to the "older" one depending on iteration.
-    void applyServerRolesEvent(const QJsonObject& content, qint64 originMs);
+    // `force` skips the legacy-document guard: used only to put back a copy
+    // this client already held when a write of its own was refused.
+    void applyServerRolesEvent(const QJsonObject& content, qint64 originMs,
+                               bool force = false);
+    // Server name/icon and the screen-share caps, latest-wins like the rest.
+    void applyServerInfoEvent(const QJsonObject& content, qint64 originMs);
+    void applyScreenShareEvent(const QJsonObject& content, qint64 originMs);
+    void writeServerInfo(const QString& targetRoom, const QJsonObject& content);
+    static QJsonObject screenShareContent(int maxFps, int maxWidth, int maxJpeg,
+                                          int maxBitrateKbps, bool allowLossless);
     void applyMemberRolesEvent(const QString& userId, const QJsonObject& content,
                                qint64 originMs);
     void applyChannelPermissionsEvent(const QString& roomId, const QString& stateKey,
@@ -2080,6 +2152,8 @@ private:
     QMap<QString, qint64> m_memberRolesTs;                     // userId -> ms
     QMap<QPair<QString, QString>, qint64> m_channelOverrideTs; // (roomId, key)
     QMap<QString, qint64> m_channelSettingsTs;                 // roomId -> ms
+    qint64 m_serverInfoTs = 0;
+    qint64 m_screenShareTs = 0;
 
     // Track first sync in this session — only prune hidden rooms once, since
     // subsequent (incremental) syncs only include rooms with new activity.

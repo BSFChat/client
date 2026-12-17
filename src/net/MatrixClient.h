@@ -244,6 +244,10 @@ public:
     // The largest file the server takes (m.upload.size). A message longer than
     // a message is sent as a file only up to this size.
     qint64 maxUploadBytes() const { return m_maxUploadBytes; }
+    // Whether /versions advertises unstable_features["bsfchat.private_channels"]:
+    // the server hides a channel created with "bsfchat.private" itself, so
+    // making one needs no MANAGE_ROLES. Learned by getServerLimits.
+    bool serverCreatesPrivateChannels() const { return m_serverCreatesPrivateChannels; }
     // Empty when `content` (an m.room.message) fits both ceilings; otherwise a
     // sentence a person can act on: what is too big, by how much, and what
     // the server takes. Checked before the PUT so an oversize send is refused
@@ -469,18 +473,26 @@ public:
                      const QString& eventId, const QString& reason = {});
     // Add `userId` to `roomId` — POST /rooms/{roomId}/invite.
     //
-    // Unlike kick/ban/unban below, which are fire-and-forget, this one reports
-    // back: it is a construction, not a moderation act, and the person who
+    // This one reports back (as kick/ban/unban below now do too): the person who
     // asked for it is sitting in front of a dialog waiting to find out whether
     // it worked. The reply comes back as inviteSucceeded / inviteFailed, both
     // of which echo the user id so a reply that lands after the field was
     // retyped is still attributed to the right target.
     void inviteUser(const QString& roomId, const QString& userId);
-    void kickUser(const QString& roomId, const QString& userId, const QString& reason = {});
-    void banUser(const QString& roomId, const QString& userId, const QString& reason = {});
+    // Each reports its outcome on moderationReplied, tagged with `requestId`
+    // (they used to be fire-and-forget, so a refused kick or ban looked like
+    // one that worked).
+    void kickUser(const QString& roomId, const QString& userId, const QString& reason = {},
+                  const QString& requestId = {});
+    void banUser(const QString& roomId, const QString& userId, const QString& reason = {},
+                 const QString& requestId = {});
     // Reverses a ban on `userId` in `roomId`. The user goes back to "leave"
     // state and can be re-invited / rejoin like anyone else.
-    void unbanUser(const QString& roomId, const QString& userId);
+    void unbanUser(const QString& roomId, const QString& userId,
+                   const QString& requestId = {});
+    // GET the server-wide ban list (bsfchat/server_bans), one page. `after` is
+    // the previous page's next_from. Answers on serverBansPage/serverBansFailed.
+    void getServerBans(const QString& after = {});
 
     // Voice
     // `deviceId` goes into the m.call.member row, which is how a client
@@ -516,11 +528,15 @@ public:
     // Categories & Channels
     void createCategoryRoom(const QString& name);
     // Create a text or voice channel. Channels are always created public so
-    // they auto-join to everyone — privacy is later enforced by a per-channel
-    // @everyone DENY VIEW_CHANNEL override, applied separately by the caller
-    // listening on createRoomSuccess.
+    // they auto-join to everyone — privacy is enforced by a per-channel
+    // @everyone DENY VIEW_CHANNEL override. With `makePrivate` the request asks
+    // the server to write that override before anyone can see the room
+    // ("bsfchat.private": true); a server that did so says so in its reply,
+    // reported as createRoomMadePrivate just before createRoomSuccess. An older
+    // server ignores the key and the caller has to apply the override itself.
     void createChannelInCategory(const QString& requestId, const QString& name,
-                                 const QString& categoryId, bool isVoice = false);
+                                 const QString& categoryId, bool isVoice = false,
+                                 bool makePrivate = false);
     void moveChannel(const QString& roomId, const QString& categoryId);
     void setChannelOrder(const QString& roomId, int order);
     void setRoomState(const QString& roomId, const QString& eventType, const QString& stateKey, const QByteArray& content);
@@ -542,6 +558,7 @@ signals:
     // accepted.
     void redactSucceeded(const QString& requestId, const QString& eventId);
     void redactFailed(const QString& requestId, const QString& error);
+    void createRoomMadePrivate(const QString& requestId);
     void createRoomSuccess(const QString& requestId, const QString& roomId);
     void createRoomError(const QString& requestId, const QString& error);
 
@@ -629,6 +646,7 @@ signals:
     void mediaConfigResult(qint64 maxUploadBytes);
     // The server's send ceilings changed (see getServerLimits).
     void serverLimitsChanged();
+    void serverFeaturesChanged();
 
     void voiceJoined(const QString& roomId, const QJsonArray& members);
     // Same reply, with the server's session token for this membership.
@@ -797,9 +815,20 @@ signals:
     // message decoded from the response body (or Qt's network error).
     void stateEventError(const QString& roomId, const QString& eventType,
                          const QString& stateKey, int status, const QString& error);
+    // The same PUT was accepted. Lets a caller that applied a write locally
+    // know it may stop waiting for the outcome.
+    void stateEventSent(const QString& roomId, const QString& eventType,
+                        const QString& stateKey);
 
     void categoryRoomCreated(const QString& roomId);
     void channelMoved();
+    void channelMoveFailed(const QString& roomId, const QString& error);
+    void serverBansPage(const QJsonArray& bans, const QString& nextFrom);
+    // `status` 404 means the server predates the endpoint.
+    void serverBansFailed(int status, const QString& error);
+    // The answer to one kick/ban/unban request. `error` is empty when ok.
+    void moderationReplied(const QString& requestId, const QString& roomId, bool ok,
+                           const QString& error);
     void channelOrderSet();
     void channelOrderFailed(const QString& roomId, const QString& error);
     void displayNameUpdateFailed(const QString& error);
@@ -807,6 +836,7 @@ signals:
     void roomStateResult(const QString& roomId, const QString& eventType, const QJsonObject& content);
     void displayNameUpdated();
     void avatarUrlUpdated();
+    void avatarUrlUpdateFailed(const QString& error);
 
     void loginFlowsResult(const QJsonArray& flows);
 
@@ -830,9 +860,12 @@ signals:
 private:
     // Protocol defaults until the server says otherwise.
     int m_maxBodyBytes = static_cast<int>(bsfchat::limits::kMaxMessageBodyBytes);
+    bool m_serverCreatesPrivateChannels = false;
     int m_maxFormattedBytes = static_cast<int>(bsfchat::limits::kMaxFormattedBodyBytes);
     qint64 m_maxUploadBytes = bsfchat::client::share::kDefaultMaxUploadBytes;
 
+    void connectModerationReply(QNetworkReply* reply, const QString& requestId,
+                                const QString& roomId);
     QNetworkReply* makeRequest(const QString& method, const QString& path,
                                 const QByteArray& body = {});
     QUrl buildUrl(const QString& path) const;
