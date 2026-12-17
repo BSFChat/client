@@ -879,6 +879,13 @@ Rectangle {
                 // jump back toward the bottom after pagination.
                 property real paginationAnchorContentHeight: -1
                 property real paginationAnchorContentY: 0
+                // The row the reader is looking at, and where it sits in the
+                // viewport. Restoring THAT row's offset is what keeps the
+                // reader in place: whether Qt pushes the loaded rows down or
+                // moves originY up instead depends on where row 0 was when
+                // the insert happened, and contentY reads the same in both.
+                property string _paginationAnchorEventId: ""
+                property real _paginationAnchorOffset: 0
                 readonly property int paginationTriggerPx: 200
 
                 // ── Which growth is the prepend? (U-M1, U-M2) ─────────
@@ -910,12 +917,30 @@ Rectangle {
                     _paginationAnchorCount = count;
                     _paginationRequested = true;
                     _paginationLanded = false;
+                    _recordPaginationAnchorRow();
+                }
+
+                // Re-taken whenever the view moves while the request is in
+                // flight: the reader (or a jump to the end) may be somewhere
+                // else entirely by the time the page lands.
+                function _recordPaginationAnchorRow() {
+                    _paginationAnchorEventId = "";
+                    var idx = indexAt(width / 2, contentY + height / 2);
+                    if (idx < 0) idx = indexAt(width / 2, contentY + 1);
+                    var it = idx >= 0 ? itemAtIndex(idx) : null;
+                    // The delegate's own alias; an unsent echo has no id and
+                    // cannot anchor.
+                    var eid = it && it.bubble ? it.bubble.eventId : "";
+                    if (!eid) return;
+                    _paginationAnchorEventId = eid;
+                    _paginationAnchorOffset = it.y - contentY;
                 }
 
                 function _disarmPaginationAnchor() {
                     paginationAnchorContentHeight = -1;
                     _paginationRequested = false;
                     _paginationLanded = false;
+                    _paginationAnchorEventId = "";
                 }
 
                 Connections {
@@ -1076,10 +1101,39 @@ Rectangle {
                     atBottom = live;
                     var mm = messageModelRef;
                     if (mm) {
+                        // A thumb dragged UP is leaving the end even while it
+                        // is still inside the tolerance band; only the very
+                        // end, or a drag downward into the band, re-pins.
+                        var userDriven = _userDrivenScroll();
+                        var pin = live;
+                        if (userDriven && contentY < _lastContentY - 0.5
+                            && !_atVeryEnd())
+                            pin = false;
                         followEnd = mm.followEndAfterContentYSample(
-                            followEnd, _userDrivenScroll(), live);
+                            followEnd, userDriven, pin);
                     }
-                    if (!initialLoad && contentY < paginationTriggerPx) {
+                    _lastContentY = contentY;
+                    if (_paginationRequested && !_paginationLanded) {
+                        paginationAnchorContentY = contentY;
+                        _recordPaginationAnchorRow();
+                    }
+                    // Only a reader who has LEFT the end is scrolling toward
+                    // the top. While followEnd holds, a contentY near the top
+                    // is layout: the bottom-anchor margin falling away when a
+                    // short cached window is joined by the first /messages
+                    // page snaps contentY to the top for an instant, and
+                    // treating that as a scroll armed a back-pagination
+                    // anchored on the transient top. When that page landed
+                    // the "restore" put the view at the top of the history,
+                    // or thousands of pixels past the end with nothing drawn
+                    // (first open of a busy channel).
+                    // Measured from originY, like _isAtEnd(): the top of the
+                    // content is at originY, which ListView moves by
+                    // whatever it estimates as rows come and go. A bare
+                    // contentY never got under the trigger when originY sat
+                    // above it, and scrolling to the top loaded nothing.
+                    if (!initialLoad && !followEnd
+                        && contentY - originY < paginationTriggerPx) {
                         _maybeLoadOlder();
                     }
                 }
@@ -1357,7 +1411,15 @@ Rectangle {
                 // preemptively flip it false here — a short wheel tick that
                 // happens to land inside the end band shouldn't be punished
                 // by having atBottom first set false and then back true.
+                property real _movementStartY: 0
+                property real _lastContentY: 0
+                function _atVeryEnd() {
+                    return contentY >= TimelineOverlay.restingContentY(
+                        originY, topMargin, contentHeight, height) - 1;
+                }
+
                 onMovementStarted: {
+                    _movementStartY = contentY;
                     initialLoad = false;
                     scrollTimer.stop();
                     // User dragging / wheeling means they explicitly
@@ -1387,8 +1449,17 @@ Rectangle {
                 onMovementEnded: {
                     // The user let go. Where they landed IS their intent, so
                     // this is one of the few places allowed to set both.
+                    //
+                    // Direction matters. One wheel notch up from the end moves
+                    // less than bottomTolerance, so "inside the band" alone
+                    // re-pinned it and the next reflow yanked the reader back
+                    // down: a slow wheel could never leave the bottom. A move
+                    // UP keeps the pin only if it somehow ended at the very
+                    // end; a move down into the band is reaching the end and
+                    // re-pins as before.
                     atBottom = _isAtEnd();
-                    followEnd = atBottom;
+                    var movedUp = contentY < _movementStartY - 0.5;
+                    followEnd = atBottom && (!movedUp || _atVeryEnd());
                 }
 
                 // When content grows (new message, image loaded), auto-scroll
@@ -1411,6 +1482,7 @@ Rectangle {
                         // prepend's alone (U-M2).
                         paginationAnchorContentHeight = contentHeight;
                         paginationAnchorContentY = contentY;
+                        _recordPaginationAnchorRow();
                     }
                     var paginating = _paginationLanded
                                   && paginationAnchorContentHeight >= 0
@@ -1433,6 +1505,19 @@ Rectangle {
                         return;
                     }
                     if (!paginating) return;
+                    var amm = messageModelRef;
+                    var aidx = _paginationAnchorEventId !== "" && amm
+                        ? amm.indexForEventId(_paginationAnchorEventId) : -1;
+                    var aitem = aidx >= 0 ? itemAtIndex(aidx) : null;
+                    if (aitem) {
+                        // Put the row the reader was looking at back where it
+                        // was in the viewport, whichever way Qt laid out the
+                        // insert.
+                        var want = aitem.y - _paginationAnchorOffset;
+                        if (Math.abs(contentY - want) >= 1) contentY = want;
+                        _disarmPaginationAnchor();
+                        return;
+                    }
                     {
                         var delta = contentHeight - paginationAnchorContentHeight;
                         // Has Qt already shifted contentY to compensate for the
