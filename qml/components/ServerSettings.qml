@@ -362,15 +362,19 @@ Popup {
     }
     // While this popup is open its banner is the error surface; main.qml's
     // global toast stands down so one failure is not reported twice.
+    // Channel Settings opened from the Channels tab sits on top of this
+    // popup and hides the banner, so main.qml's toast reports then instead.
+    readonly property var _window: contentItem ? contentItem.Window.window : null
     onVisibleChanged: {
-        var w = contentItem ? contentItem.Window.window : null;
-        if (w && w.serverSettingsShowsWriteErrors !== undefined)
-            w.serverSettingsShowsWriteErrors = visible;
+        if (_window && _window.serverSettingsShowsWriteErrors !== undefined)
+            _window.serverSettingsShowsWriteErrors = visible;
     }
     Connections {
         target: serverManager.activeServer
         function onStateWriteFailed(kind, status, error) {
             if (!serverSettingsPopup.visible) return;
+            if (serverSettingsPopup._window && serverSettingsPopup._window.channelSettingsOpen === true)
+                return;
             var prefix;
             switch (kind) {
                 case "role-assign":

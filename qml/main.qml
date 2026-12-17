@@ -10,6 +10,8 @@ ApplicationWindow {
     // Set by ServerSettings while it is open: its inline banner reports
     // stateWriteFailed then, so the global toast below does not repeat it.
     property bool serverSettingsShowsWriteErrors: false
+    // Set by ChannelSettings while it is open; it covers that banner.
+    property bool channelSettingsOpen: false
     // Window geometry is restored from settings in Component.onCompleted.
     // These values are the first-run defaults only — negative persisted
     // coords fall back to here.
@@ -696,7 +698,7 @@ ApplicationWindow {
             // where a setting dialog is open. Show a toast for the
             // "someone clicked Save then wandered away" case, too —
             // but only then: with the dialog open, both fired.
-            if (root.serverSettingsShowsWriteErrors) return;
+            if (root.serverSettingsShowsWriteErrors && !root.channelSettingsOpen) return;
             var msg;
             switch (kind) {
                 case "role-assign":     msg = "Couldn't save role assignments"; break;

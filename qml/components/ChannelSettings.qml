@@ -62,6 +62,13 @@ Popup {
     // The surface a screen reader lands on when this opens, named with the
     // same wording the header bar shows.
 
+    // Tells main.qml that this dialog covers Server Settings' error banner,
+    // so the global toast reports a failed write instead.
+    onVisibleChanged: {
+        var w = contentItem ? contentItem.Window.window : null;
+        if (w && w.channelSettingsOpen !== undefined) w.channelSettingsOpen = visible;
+    }
+
     onOpened: {
         // D-L: the dialog opened with nothing focused, so the first keypress
         // went nowhere.
