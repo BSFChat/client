@@ -349,9 +349,13 @@ Item {
                 color: Theme.fg3
             }
 
-            RowLayout {
+            // One row on a desktop, a stack on a phone: two 180 pt fields,
+            // a third and the button do not fit a phone pane side by side.
+            GridLayout {
                 Layout.fillWidth: true
-                spacing: Theme.sp.s3
+                columns: Theme.isMobile ? 1 : 4
+                columnSpacing: Theme.sp.s3
+                rowSpacing: Theme.sp.s3
 
                 component BotField: TextField {
                     id: botFieldRoot
@@ -381,7 +385,8 @@ Item {
                         ? localpartField.problem
                         : qsTr("Keeps the %1 prefix").arg(
                               botPane._model ? botPane._model.localpartPrefix : "")
-                    Layout.preferredWidth: 180
+                    Layout.preferredWidth: Theme.isMobile ? -1 : 180
+                    Layout.fillWidth: Theme.isMobile
                     // Prefilled, not merely hinted. `bot_` is mandatory
                     // server-side (protocol bot::kLocalpartPrefix) and it is
                     // the one rule an operator has no way to guess: in the
@@ -433,7 +438,8 @@ Item {
                     id: botNameField
                     Accessible.role: Accessible.EditableText
                     Accessible.name: qsTr("Bot display name")
-                    Layout.preferredWidth: 180
+                    Layout.preferredWidth: Theme.isMobile ? -1 : 180
+                    Layout.fillWidth: Theme.isMobile
                     placeholderText: "Display name"
                 }
                 BotField {
@@ -750,7 +756,8 @@ Item {
         id: deactivateConfirm
         parent: Overlay.overlay
         anchors.centerIn: Overlay.overlay
-        width: 420
+        // Clamped: a bare 420 overflows a phone (as ConfirmDialog does).
+        width: Math.min(420, (Overlay.overlay ? Overlay.overlay.width : 420) - 32)
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         padding: Theme.sp.s7
