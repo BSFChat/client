@@ -20,6 +20,13 @@ ApplicationWindow {
     visible: true
     visibility: Window.Maximized
     color: Theme.bg0
+    // Every attached `ToolTip.text:` in the app shares one instance drawn
+    // by the Basic style, which paints it from these two palette roles —
+    // a white box in the dark theme until they were set. (Untrusted text
+    // still goes through PlainToolTip: this colours the box, it does not
+    // make the style's Text plain.)
+    palette.toolTipBase: Theme.bg3
+    palette.toolTipText: Theme.fg0
 
     // ── Safe-area handling ───────────────────────────────────────
     //
@@ -367,6 +374,11 @@ ApplicationWindow {
     function toastSuccess(t) { toastHostGlobal.success(t); }
     function toastWarn(t)    { toastHostGlobal.warn(t); }
     function toastError(t)   { toastHostGlobal.error(t); }
+
+    // Upload, save, notification-level, open-file and voice failures. The
+    // desktop shell had these and this one did not, so on a phone each of
+    // them failed in silence.
+    ConnectionErrorToasts { toaster: root }
 
     // ── Top bar ──────────────────────────────────────────────────
     // Minimal: channel name + burger (drawers). Title taps open the
