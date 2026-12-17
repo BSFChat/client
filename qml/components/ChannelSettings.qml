@@ -100,6 +100,8 @@ Popup {
         {key: "send",    label: "Send messages",   flag: 0x0002, hint: ""},
         {key: "attach",  label: "Attach files",    flag: 0x0004, hint: ""},
         {key: "embed",   label: "Embed links",     flag: 0x0008, hint: ""},
+        {key: "react",   label: "Add reactions",   flag: 0x4000,
+         hint: "React to messages in this channel."},
         {key: "manmsg",  label: "Manage messages", flag: 0x0010,
          hint: "Delete anyone's message. Also bypasses slowmode."},
         {key: "mentall", label: "Mention @everyone", flag: 0x0200,
@@ -472,7 +474,8 @@ Popup {
                             }
 
                             Keys.onEscapePressed: _resync()
-                            Keys.onReturnPressed: saveNameBtn.clicked()
+                            // Same gate as the button: Enter used to save an empty name.
+                            Keys.onReturnPressed: if (saveNameBtn.enabled) saveNameBtn.clicked()
                         }
                         Button {
                             id: saveNameBtn
@@ -564,7 +567,7 @@ Popup {
                             }
 
                             Keys.onEscapePressed: _resync()
-                            Keys.onReturnPressed: saveTopicBtn.clicked()
+                            Keys.onReturnPressed: if (saveTopicBtn.enabled) saveTopicBtn.clicked()
                         }
                         Button {
                             id: saveTopicBtn
@@ -637,7 +640,7 @@ Popup {
                         // without this the box announces only its value.
                         Accessible.name: qsTr("Slowmode")
                         Accessible.description: qsTr("How long members must wait between messages")
-                        model: [
+                        readonly property var _presets: [
                             {label: "Off",        seconds: 0},
                             {label: "5 seconds",  seconds: 5},
                             {label: "10 seconds", seconds: 10},
@@ -647,20 +650,55 @@ Popup {
                             {label: "10 minutes", seconds: 600},
                             {label: "1 hour",     seconds: 3600}
                         ]
+                        // The stored value. A value set elsewhere that is not
+                        // one of the presets (a bot, another client, 15 s) gets
+                        // its own row rather than being shown as "Off".
+                        property int _stored: 0
+                        model: {
+                            var m = _presets.slice();
+                            var found = false;
+                            for (var i = 0; i < m.length; i++)
+                                if (m[i].seconds === _stored) found = true;
+                            if (!found && _stored > 0) {
+                                var at = 0;
+                                while (at < m.length && m[at].seconds < _stored) at++;
+                                m.splice(at, 0, {label: _customLabel(_stored), seconds: _stored});
+                            }
+                            return m;
+                        }
                         textRole: "label"
                         valueRole: "seconds"
 
+                        function _customLabel(sec) {
+                            if (sec % 3600 === 0) return (sec / 3600) + (sec === 3600 ? " hour" : " hours");
+                            if (sec % 60 === 0) return (sec / 60) + (sec === 60 ? " minute" : " minutes");
+                            return sec + (sec === 1 ? " second" : " seconds");
+                        }
+
+                        // Re-read the stored value whenever it may differ from
+                        // what is shown: a sync bump, the dialog reopening, a
+                        // different channel, and a refused write (the box would
+                        // otherwise keep showing the value the server said no to).
                         Component.onCompleted: syncIndex()
                         Connections {
                             target: channelSettings
                             function on_GenChanged() { slowmodeCombo.syncIndex(); }
+                            function onAboutToShow() { slowmodeCombo.syncIndex(); }
+                            function onRoomIdChanged() { slowmodeCombo.syncIndex(); }
+                        }
+                        Connections {
+                            target: serverManager.activeServer
+                            ignoreUnknownSignals: true
+                            function onStateWriteFailed(kind, status, error) {
+                                if (kind === "channel-settings") slowmodeCombo.syncIndex();
+                            }
                         }
                         function syncIndex() {
                             if (!serverManager.activeServer) return;
-                            var cur = serverManager.activeServer.channelSlowmode(
+                            _stored = serverManager.activeServer.channelSlowmode(
                                 channelSettings.roomId);
                             for (var i = 0; i < model.length; i++) {
-                                if (model[i].seconds === cur) {
+                                if (model[i].seconds === _stored) {
                                     currentIndex = i;
                                     return;
                                 }
