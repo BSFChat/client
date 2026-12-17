@@ -232,6 +232,14 @@ void Settings::addServer(const ServerEntry& entry)
     writeServers(servers);
 }
 
+void Settings::insertServer(int index, const ServerEntry& entry)
+{
+    auto servers = savedServers();
+    servers.insert(qBound(0, index, int(servers.size())), entry);
+
+    writeServers(servers);
+}
+
 void Settings::removeServer(int index)
 {
     auto servers = savedServers();

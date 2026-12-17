@@ -475,6 +475,17 @@ public:
     Q_INVOKABLE void markRoomRead(const QString& roomId, qint64 tsMs);
     Q_INVOKABLE void setTimelineAtBottom(bool atBottom);
 
+    // Whether this connection is the server on screen. Set by ServerManager
+    // whenever the active server changes; every other connection's active
+    // room is only the one it would reopen.
+    void setForegroundServer(bool foreground);
+    // THE predicate for "the user is looking at this room right now": it is
+    // this server's open room, this server is the one shown, the app is in
+    // front, and the timeline was last reported parked at its end. The sync
+    // path marks a room read only when this holds; the view should ask the
+    // same question rather than re-derive it.
+    Q_INVOKABLE bool isViewingRoom(const QString& roomId) const;
+
     // "The room on screen has been read", asked at a moment the VIEW cannot
     // see — specifically the application leaving the foreground.
     //
@@ -1574,6 +1585,9 @@ private:
     // The next live sync is a full re-sync after an abandoned since token:
     // treat it as catch-up (no message notifications).
     bool m_catchUpSyncPending = false;
+    // A sync chain has broken (since token abandoned, re-login): the next
+    // reply is a full sync. One place, so every such path resets the same.
+    void beginSyncEpoch();
     int m_unreadCount = 0;
     int m_mentionCount = 0;
     int m_directUnreadCount = 0;
@@ -1600,6 +1614,11 @@ public:
     // the bottom of a busy channel; without this it would be one HTTP
     // request per inbound message.
     QHash<QString, qint64> m_sentReadMarkerTs;
+    // Retries spent on a room's failing read marker (onReadMarkerResult).
+    QHash<QString, int> m_readMarkerRetries;
+    void onReadMarkerResult(const QString& roomId, qint64 ts, bool ok, bool transient);
+    // See setForegroundServer().
+    bool m_foregroundServer = false;
     // RoomTimelineCache::generation of each room's window as last written
     // to (or read from) LocalCache, so a room switch skips rewriting a
     // window that has not changed.
@@ -1730,6 +1749,10 @@ public:
     // can surface a quiet indicator on non-active channels where
     // someone is typing. Set entries are user IDs minus self.
     QMap<QString, QStringList> m_roomTyping;
+    // When each user in m_roomTyping was last reported (util/TypingExpiry.h).
+    QHash<QString, QHash<QString, qint64>> m_roomTypingSeenMs;
+    QTimer* m_typingExpiryTimer = nullptr;
+    void refreshTypingDisplay();
     int m_typingGeneration = 0;
 
     // roomId → when /members was last fetched for it, and how long that

@@ -356,6 +356,54 @@ private slots:
         QVERIFY(roster.at(-1) == nullptr);
         QVERIFY(roster.at(1) == nullptr);
     }
+
+    // ── saved rows vs roster indices ─────────────────────────────
+    //
+    // Sign-ins still in progress are in the roster but have no saved row.
+    // Addressing saved rows by roster index let a second BSFChat ID
+    // sign-in that finished first be overwritten by the first one, and a
+    // failed pending sign-in delete ANOTHER server's row and token.
+
+    void pendingSignInsFinishingOutOfOrderGetTheirOwnRows()
+    {
+        // Two sign-ins on a fresh device: neither saved yet.
+        roster.append(makeConn("A"));
+        roster.append(makeConn("B"));
+        QCOMPARE(roster.savedRow(0), -1);
+        QCOMPARE(roster.savedRow(1), -1);
+
+        // B finishes first: it becomes saved row 0.
+        QCOMPARE(roster.markPersisted(1), 0);
+        // A finishes: it must be INSERTED at row 0, not overwrite B's.
+        QCOMPARE(roster.markPersisted(0), 0);
+        QCOMPARE(roster.savedRow(0), 0);
+        QCOMPARE(roster.savedRow(1), 1);
+    }
+
+    void removingPendingSignInLeavesSavedRowsAlone()
+    {
+        QList<int> savedRemoved;
+        roster.hooks.savedRowRemoved = [&](int row) { savedRemoved << row; };
+        roster.append(makeConn("A"));                       // pending
+        roster.append(makeConn("B"), /*persisted=*/true);   // restored: row 0
+
+        QCOMPARE(roster.savedRow(1), 0);
+        roster.remove(0);                                   // A's sign-in fails
+        QVERIFY(savedRemoved.isEmpty());
+        QCOMPARE(roster.savedRow(0), 0);
+
+        roster.remove(0);                                   // user removes B
+        QCOMPARE(savedRemoved, QList<int>({0}));
+    }
+
+    void replaceKeepsSavedRow()
+    {
+        roster.append(makeConn("A"), true);
+        roster.append(makeConn("B"));
+        roster.replace(0, makeConn("A2"));
+        QCOMPARE(roster.savedRow(0), 0);
+        QCOMPARE(roster.savedRow(1), -1);
+    }
 };
 
 QTEST_APPLESS_MAIN(TestServerRoster)

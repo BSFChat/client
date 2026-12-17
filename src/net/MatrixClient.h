@@ -408,7 +408,10 @@ public:
 
     // Read marker (server-tracked unread counts).
     // Server marks everything currently in the room as read for this user.
-    void sendReadMarker(const QString& roomId);
+    // eventId empty = "up to the room's newest". `done(ok, transient)`:
+    // transient = a network or server failure worth retrying.
+    void sendReadMarker(const QString& roomId, const QString& eventId = {},
+                        std::function<void(bool ok, bool transient)> done = {});
 
     // Full-text message search — POST /_matrix/client/v3/search.
     //

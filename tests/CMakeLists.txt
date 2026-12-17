@@ -1075,6 +1075,13 @@ target_compile_definitions(test_read_state PRIVATE
 target_link_libraries(test_read_state PRIVATE Qt6::Core Qt6::Test)
 add_test(NAME test_read_state COMMAND test_read_state)
 
+# Typing indicators expire on the client too: servers before the empty-list
+# fix never told anyone a user had stopped. Header-only (src/util/TypingExpiry.h).
+qt_add_executable(test_typing_expiry test_typing_expiry.cpp)
+target_include_directories(test_typing_expiry PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_typing_expiry PRIVATE Qt6::Core Qt6::Test)
+add_test(NAME test_typing_expiry COMMAND test_typing_expiry)
+
 # Add-server URL resolution: normalisation, Matrix .well-known discovery,
 # and the honest login-flow outcome that replaced "any error means
 # password-only" (which is how `bsfchat.com` produced a registration form

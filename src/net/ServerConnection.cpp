@@ -25,6 +25,7 @@
 #include "util/MediaUrl.h"
 #include "util/MemberCache.h"
 #include "util/MentionBadge.h"
+#include "util/TypingExpiry.h"
 #include "util/ModerationScope.h"
 #include "util/PermissionMath.h"
 #include "util/SedEdit.h"
@@ -76,6 +77,8 @@ namespace js = bsfchat::jsonsafe;
 // silently. QPermission is Qt 6.5+; older Qt just skips this.
 #if QT_CONFIG(permissions)
 #include <QCoreApplication>
+#include <QGuiApplication>
+#include <QPointer>
 #include <QPermissions>
 #endif
 
@@ -84,6 +87,8 @@ namespace js = bsfchat::jsonsafe;
 // burst a room entry produces, short enough that another device sees the
 // channel read effectively at once.
 static constexpr int kReadMarkerCoalesceMs = 750;
+// Network/server failures of one read marker retried this many times.
+static constexpr int kReadMarkerMaxRetries = 3;
 
 // HistoryFillStop as a word, for the channel-switch trace. Not a QMetaEnum:
 // util/HistoryFill.h is header-only and Qt-Core-free on purpose, so that its
@@ -552,7 +557,7 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     // initial sync: catch-up, not live traffic, so it must not notify for
     // every unread message on the server.
     connect(m_syncLoop, &SyncLoop::sinceTokenAbandoned, this,
-            [this] { m_catchUpSyncPending = true; });
+            &ServerConnection::beginSyncEpoch);
     connect(m_client, &MatrixClient::joinedRoomsResult, this,
             &ServerConnection::onJoinedRoomsResult);
 
@@ -923,6 +928,21 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     m_readMarkerTimer->setInterval(kReadMarkerCoalesceMs);
     connect(m_readMarkerTimer, &QTimer::timeout, this,
             &ServerConnection::flushReadMarkers);
+
+    // Typing expiry: drops anyone not re-reported for kTypingExpiryMs, for
+    // servers that never send the empty list (util/TypingExpiry.h). Runs only
+    // while somebody is typing somewhere.
+    m_typingExpiryTimer = new QTimer(this);
+    m_typingExpiryTimer->setInterval(5000);
+    connect(m_typingExpiryTimer, &QTimer::timeout, this, [this]() {
+        if (bsfchat::client::expireTyping(m_roomTyping, m_roomTypingSeenMs,
+                                          QDateTime::currentMSecsSinceEpoch())) {
+            ++m_typingGeneration;
+            emit roomTypingChanged();
+            refreshTypingDisplay();
+        }
+        if (m_roomTyping.isEmpty()) m_typingExpiryTimer->stop();
+    });
 
     // Stop timer: sends typing=false after 5 seconds of no typing activity
     m_typingStopTimer = new QTimer(this);
@@ -1394,6 +1414,10 @@ void ServerConnection::applyLoginResponse(const bsfchat::LoginResponse& resp)
     m_forceFullSync = true;
     m_syncLoop->setSince(QString());
     if (m_cacheWired) m_cache->clearSyncToken();
+    // Everything else a broken sync chain needs, exactly as for a token the
+    // server abandoned: no notification burst for the catch-up, no cached
+    // window replayed across the gap.
+    if (m_firstSyncProcessed) beginSyncEpoch();
 
     emit userIdChanged();
     emit displayNameChanged();
@@ -1794,6 +1818,7 @@ void ServerConnection::disconnectFromServer()
     for (const QString& roomId : std::as_const(m_pendingReadMarkers))
         m_sentReadMarkerTs.remove(roomId);
     m_pendingReadMarkers.clear();
+    m_readMarkerRetries.clear();
 
     m_connected = false;
     m_connectionStatus = 0;
@@ -1875,15 +1900,22 @@ void ServerConnection::startSync()
         // rooms again.
         connect(m_syncLoop, &SyncLoop::sinceTokenAbandoned, this, [this] {
             m_cache->clearSyncToken();
-            m_resumedFromCache = false;
-            // The chain of syncs that guaranteed head-currency is broken, so
-            // no window may be replayed until a full sync has re-established
-            // it. Stale, not dropped: the events are still worth having once
-            // the next sync vouches for them.
-            m_timelines.markStale();
         });
     }
     m_syncLoop->start();
+}
+
+void ServerConnection::beginSyncEpoch()
+{
+    // The next reply is a full initial sync: catch-up, not live traffic, so
+    // it must not notify for every unread message on the server.
+    m_catchUpSyncPending = true;
+    m_resumedFromCache = false;
+    // The chain of syncs that guaranteed head-currency is broken, so no
+    // window may be replayed until a full sync has re-established it. Stale,
+    // not dropped: the full sync restarts each window it cannot join up to
+    // (`limited`, in processSyncResponse) and keeps the rest.
+    m_timelines.markStale();
 }
 
 qint64 ServerConnection::sinceRoomOpenMs() const
@@ -2121,9 +2153,61 @@ void ServerConnection::setActiveRoom(const QString& roomId)
     refreshUnreadState();
 }
 
+// Rebuild the active-room typing display string. We resolve user ids ->
+// display names lazily here (instead of in each per-room update) because only
+// the active room needs the rendered string; the sidebar just cares whether a
+// set is non-empty.
+void ServerConnection::refreshTypingDisplay()
+{
+    QString display;
+    {
+        const QStringList& typingIds = m_roomTyping.value(m_activeRoomId);
+        QStringList names;
+        for (const auto& uid : typingIds) {
+            QString dn = m_memberListModel ? m_memberListModel->displayNameForUser(uid) : QString();
+            if (dn.isEmpty()) {
+                dn = uid;
+                if (dn.startsWith('@')) {
+                    int colon = dn.indexOf(':');
+                    if (colon > 0) dn = dn.mid(1, colon - 1);
+                }
+            }
+            names.append(dn);
+        }
+        if (names.size() == 1) {
+            display = names[0] + " is typing...";
+        } else if (names.size() == 2) {
+            display = names[0] + " and " + names[1] + " are typing...";
+        } else if (names.size() > 2) {
+            display = "Several people are typing...";
+        }
+    }
+    if (display != m_typingDisplay) {
+        m_typingDisplay = display;
+        m_typingUsers = m_roomTyping.value(m_activeRoomId);
+        emit typingDisplayChanged();
+    }
+}
+
 void ServerConnection::setTimelineAtBottom(bool atBottom)
 {
     m_timelineAtBottom = atBottom;
+}
+
+void ServerConnection::setForegroundServer(bool foreground)
+{
+    m_foregroundServer = foreground;
+}
+
+bool ServerConnection::isViewingRoom(const QString& roomId) const
+{
+    if (roomId.isEmpty() || roomId != m_activeRoomId) return false;
+    if (!m_foregroundServer || !m_timelineAtBottom) return false;
+    // Application state, not window focus: a phone has no focused window,
+    // but it does report ApplicationActive while it is in front. No GUI
+    // application at all (unit tests) has nothing to be behind.
+    if (!qobject_cast<QGuiApplication*>(QCoreApplication::instance())) return true;
+    return QGuiApplication::applicationState() == Qt::ApplicationActive;
 }
 
 void ServerConnection::markRoomRead(const QString& roomId, qint64 tsMs)
@@ -2149,7 +2233,10 @@ void ServerConnection::markActiveRoomRead()
 {
     // Whatever happens below, anything already queued goes now: this is the
     // app leaving the foreground, and a suspended process runs no timers.
-    if (m_activeRoomId.isEmpty() || !m_timelineAtBottom || !m_messageModel) {
+    // Only the server on screen: every other connection's "active room" is
+    // just the one it would reopen, and nobody is looking at it.
+    if (m_activeRoomId.isEmpty() || !m_foregroundServer || !m_timelineAtBottom
+        || !m_messageModel) {
         flushReadMarkers();
         return;
     }
@@ -2163,7 +2250,54 @@ void ServerConnection::flushReadMarkers()
     m_readMarkerTimer->stop();
     if (m_pendingReadMarkers.isEmpty()) return;
     const QSet<QString> rooms = std::exchange(m_pendingReadMarkers, {});
-    for (const QString& roomId : rooms) m_client->sendReadMarker(roomId);
+    for (const QString& roomId : rooms) {
+        // Name the event the marker goes to. An empty body means "up to the
+        // room's newest", which also covers whatever arrived after the user
+        // last saw the room. Falls back to that when the event is not in the
+        // held window (old servers ignore the name either way).
+        const qint64 ts = m_sentReadMarkerTs.value(roomId, 0);
+        QString eventId;
+        if (ts > 0) {
+            if (const auto* window = m_timelines.window(roomId)) {
+                for (auto it = window->crbegin(); it != window->crend(); ++it) {
+                    if (static_cast<qint64>(it->origin_server_ts) <= ts) {
+                        eventId = QString::fromStdString(it->event_id);
+                        break;
+                    }
+                }
+            }
+        }
+        QPointer<ServerConnection> self(this);
+        m_client->sendReadMarker(roomId, eventId,
+            [self, roomId, ts](bool ok, bool transient) {
+                if (!self) return;
+                self->onReadMarkerResult(roomId, ts, ok, transient);
+            });
+    }
+}
+
+void ServerConnection::onReadMarkerResult(const QString& roomId, qint64 ts, bool ok,
+                                          bool transient)
+{
+    if (ok) {
+        m_readMarkerRetries.remove(roomId);
+        return;
+    }
+    // The dedupe recorded this advance as sent before it went out. Forget
+    // that, or every later markRoomRead for the same position is swallowed
+    // and the marker never reaches the server.
+    if (m_sentReadMarkerTs.value(roomId, 0) == ts) m_sentReadMarkerTs.remove(roomId);
+    // Retry a network or server failure a few times; a refusal (403) will
+    // not change by asking again.
+    const int tries = m_readMarkerRetries.value(roomId, 0);
+    if (!transient || tries >= kReadMarkerMaxRetries) {
+        m_readMarkerRetries.remove(roomId);
+        return;
+    }
+    m_readMarkerRetries.insert(roomId, tries + 1);
+    if (ts > 0 && m_sentReadMarkerTs.value(roomId, 0) < ts) m_sentReadMarkerTs.insert(roomId, ts);
+    m_pendingReadMarkers.insert(roomId);
+    if (!m_readMarkerTimer->isActive()) m_readMarkerTimer->start();
 }
 
 void ServerConnection::resyncNow()
@@ -5069,6 +5203,18 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
         // reports no highlight_count for the room — see the apply site below.
         int witnessedMentions = 0;
 
+        // A `limited` timeline (a full sync: first launch, a since token the
+        // server rejected, a re-login) starts after a gap. Appending it to
+        // the held window would leave that gap inside a window the end of
+        // this pass vouches for, so the batch starts the window over. If the
+        // room is open on screen its rows have the same gap — and a stale
+        // pagination cursor — so it is re-opened from the network instead.
+        bool reloadActiveRoom = false;
+        if (!m_hydratingFromCache && joinedRoom.timeline.limited) {
+            m_timelines.forget(roomId);
+            reloadActiveRoom = m_firstSyncProcessed && roomId == m_activeRoomId;
+        }
+
         // Process timeline events
         for (const auto& event : joinedRoom.timeline.events) {
             // One malformed event is skipped and logged, not the rest of the
@@ -5334,7 +5480,7 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
             if (!m_hydratingFromCache) m_timelines.appendLive(roomId, event);
 
             // Add messages to active room's message model
-            if (roomId == m_activeRoomId) {
+            if (roomId == m_activeRoomId && !reloadActiveRoom) {
                 m_messageModel->appendEvent(event, m_userId);
             }
             } catch (const std::exception& e) {
@@ -5342,6 +5488,12 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
             } catch (...) {
                 bsfchat::client::logSkippedEvent(event, "sync timeline");
             }
+        }
+
+        if (reloadActiveRoom) {
+            m_messageModel->clear();
+            requestHistoryFill(bsfchat::client::HistoryFillKind::Open,
+                               bsfchat::client::kHistoryFirstPageLimit);
         }
 
         // First sight of this room: give it a read marker, or the channel
@@ -5362,24 +5514,30 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
 
         // Apply server-authoritative unread count. The server already accounts
         // for the read marker, sender-is-self filtering, and backfill — so we
-        // just mirror whatever it tells us.
-        int serverUnread = joinedRoom.unread_count.value_or(0);
-        // If this is the active room, we've effectively read everything that
-        // just arrived — stay at zero locally and bump the server's marker.
-        if (roomId == m_activeRoomId) {
+        // just mirror whatever it tells us. Except for the room actually on
+        // screen (isViewingRoom), which is read as it arrives, and a batch the
+        // view has already marked read while it landed (MessageView marks rows
+        // read as they arrive at the end of the list) — the count in this
+        // response predates that marker. See core/ReadState.h.
+        const bool viewingRoom = isViewingRoom(roomId);
+        const bool readLocally = roomId == m_activeRoomId && activeRoomHadNewMessage
+            && activeRoomNewestMsgTs > 0
+            && m_sentReadMarkerTs.value(roomId, 0) >= activeRoomNewestMsgTs;
+        const auto unread = bsfchat::client::syncUnreadUpdate(
+            viewingRoom, readLocally, joinedRoom.unread_count);
+        switch (unread.action) {
+        case bsfchat::client::SyncUnreadUpdate::Action::MarkRead:
             m_roomListModel->setUnreadCount(roomId, 0);
-            if (activeRoomHadNewMessage) {
-                m_client->sendReadMarker(roomId);
-                // Keep the client-side cursor in lockstep with the
-                // server marker. The notification-filter above uses
-                // this to suppress "already read" events on next
-                // cold start.
-                if (m_settings && activeRoomNewestMsgTs > 0) {
-                    m_settings->setLastReadTs(roomId, activeRoomNewestMsgTs);
-                }
-            }
-        } else {
-            m_roomListModel->setUnreadCount(roomId, serverUnread);
+            // Through markRoomRead, so the server marker, the local cursor
+            // the notification filter reads, and the dedupe advance together.
+            if (activeRoomHadNewMessage && activeRoomNewestMsgTs > 0)
+                markRoomRead(roomId, activeRoomNewestMsgTs);
+            break;
+        case bsfchat::client::SyncUnreadUpdate::Action::Set:
+            m_roomListModel->setUnreadCount(roomId, unread.value);
+            break;
+        case bsfchat::client::SyncUnreadUpdate::Action::Keep:
+            break;
         }
 
         // Mention badge, from unread_notifications.highlight_count.
@@ -5401,7 +5559,7 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
         // The three-way choice lives in mentionBadgeUpdate() so it can be tested
         // without a server; see util/MentionBadge.h.
         const auto badge = bsfchat::client::mentionBadgeUpdate(
-            roomId == m_activeRoomId, joinedRoom.highlight_count, witnessedMentions);
+            viewingRoom || readLocally, joinedRoom.highlight_count, witnessedMentions);
         switch (badge.action) {
         case bsfchat::client::MentionBadgeUpdate::Action::SetAbsolute:
             m_roomListModel->setMentionCount(roomId, badge.value);
@@ -5429,10 +5587,8 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
                     QString usrId = QString::fromStdString(uid.get<std::string>());
                     if (usrId != m_userId) users.append(usrId);
                 }
-                auto existing = m_roomTyping.value(roomId);
-                if (existing != users) {
-                    if (users.isEmpty()) m_roomTyping.remove(roomId);
-                    else m_roomTyping[roomId] = users;
+                if (bsfchat::client::noteTyping(m_roomTyping, m_roomTypingSeenMs, roomId,
+                                                users, QDateTime::currentMSecsSinceEpoch())) {
                     ++m_typingGeneration;
                     emit roomTypingChanged();
                 }
@@ -5445,38 +5601,11 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
         }
     }
 
-    // Rebuild the active-room typing display string. We resolve user
-    // ids → display names lazily here (instead of in each per-room
-    // update above) because only the active room needs the rendered
-    // string; the sidebar just cares whether a set is non-empty.
-    QString display;
-    {
-        const QStringList& typingIds = m_roomTyping.value(m_activeRoomId);
-        QStringList names;
-        for (const auto& uid : typingIds) {
-            QString dn = m_memberListModel ? m_memberListModel->displayNameForUser(uid) : QString();
-            if (dn.isEmpty()) {
-                dn = uid;
-                if (dn.startsWith('@')) {
-                    int colon = dn.indexOf(':');
-                    if (colon > 0) dn = dn.mid(1, colon - 1);
-                }
-            }
-            names.append(dn);
-        }
-        if (names.size() == 1) {
-            display = names[0] + " is typing...";
-        } else if (names.size() == 2) {
-            display = names[0] + " and " + names[1] + " are typing...";
-        } else if (names.size() > 2) {
-            display = "Several people are typing...";
-        }
-    }
-    if (display != m_typingDisplay) {
-        m_typingDisplay = display;
-        m_typingUsers = m_roomTyping.value(m_activeRoomId);
-        emit typingDisplayChanged();
-    }
+    // Servers that never send an empty typing list (see util/TypingExpiry.h)
+    // are covered by expiring entries here.
+    if (!m_roomTyping.isEmpty() && !m_typingExpiryTimer->isActive())
+        m_typingExpiryTimer->start();
+    refreshTypingDisplay();
 
     // Update active room name/topic after processing
     if (!m_activeRoomId.isEmpty()) {
@@ -5560,7 +5689,18 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
     // Snapshot this sync for the next launch. Skipped while replaying, both
     // because it would be a no-op write and because the replay carries no
     // next_batch to record.
-    if (!m_hydratingFromCache) m_cache->recordSync(response);
+    if (!m_hydratingFromCache) {
+        m_cache->recordSync(response);
+        // recordSync dropped the stored window of every room this batch added
+        // to; make sure the next switch away from it writes one again.
+        for (const auto& [roomIdStr, joinedRoom] : response.rooms.join) {
+            for (const auto& event : joinedRoom.timeline.events) {
+                if (!bsfchat::client::RoomTimelineCache::cacheable(event)) continue;
+                m_persistedTimelineGen.remove(QString::fromStdString(roomIdStr));
+                break;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
