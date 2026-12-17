@@ -146,6 +146,12 @@ void MatrixClient::watchForTokenRejection(QNetworkReply* reply)
         const int status =
             reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (status != 401) return;
+        // A late answer for a token that has since been replaced (an upload
+        // started before a re-login) says nothing about the session now in
+        // use, and expiring it would sign the user out of a fresh session.
+        if (reply->request().rawHeader("Authorization")
+            != ("Bearer " + m_accessToken).toUtf8())
+            return;
         // peek(), not readAll(): this slot is connected first and therefore
         // runs first, and draining the buffer here would hand every existing
         // call site an empty body. Matrix error objects are a few hundred
