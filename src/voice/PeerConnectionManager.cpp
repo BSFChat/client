@@ -627,6 +627,10 @@ void PeerConnectionManager::resetAllCallbacks() noexcept {
             // BY REFERENCE — and that reference belongs to the chain the
             // track owns. Clearing the chain here expires the weak_bind
             // rather than leaving a tick to fire into it.
+            // resetCallbacks() does not cover the frame callback: the track
+            // keeps it separately. Assigning takes that callback's own lock,
+            // so this too waits for one already running.
+            try { handle->onFrame(nullptr); } catch (...) {}
             try { handle->setMediaHandler(nullptr); } catch (...) {}
         }
     });
@@ -1068,7 +1072,10 @@ void PeerConnectionManager::applyNegotiateOffer(const std::string& sdp) {
     try {
         rtc::Description desc(sdp, rtc::Description::Type::Offer);
         m_pc->setRemoteDescription(desc);
-        m_pc->setLocalDescription(rtc::Description::Type::Answer);
+        // Auto-negotiation has usually answered already; a second answer
+        // from Stable throws and fails the peer. See applyOffer().
+        if (m_pc->signalingState() == rtc::PeerConnection::SignalingState::HaveRemoteOffer)
+            m_pc->setLocalDescription(rtc::Description::Type::Answer);
     } catch (const std::exception& e) {
         failPeer("applyNegotiateOffer", e);
         return;
