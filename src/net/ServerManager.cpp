@@ -72,10 +72,19 @@ ServerManager::ServerManager(Settings* settings, QObject* parent)
     // teardown. The roster decides the *order*; these do the work.
     m_roster.hooks.rowRemoved = [this](int index) {
         m_serverListModel->removeServer(index);
-        m_settings->removeServer(index);
+    };
+    // Saved rows are addressed by savedRow(), never by roster index: a
+    // sign-in still in progress is in the roster but not saved, so the two
+    // lists only line up when nothing is pending.
+    m_roster.hooks.savedRowRemoved = [this](int row) {
+        m_settings->removeServer(row);
     };
     m_roster.hooks.persistIndex = [this](int index) {
-        m_settings->setActiveServerIndex(index);
+        // Read back at launch against the saved rows, so store the saved
+        // row. An active server still signing in has none: keep the last.
+        if (index < 0) { m_settings->setActiveServerIndex(-1); return; }
+        const int row = m_roster.savedRow(index);
+        if (row >= 0) m_settings->setActiveServerIndex(row);
     };
     m_roster.hooks.activeChanged = [this]() {
         emit activeServerChanged();
@@ -152,7 +161,7 @@ ServerManager::ServerManager(Settings* settings, QObject* parent)
         // connection, so the "Manage Account" link has no live provider to
         // read. Hand it the one this entry was saved with.
         conn->setIdentityProviderUrl(entry.identityProviderUrl);
-        m_roster.append(conn);
+        m_roster.append(conn, /*persisted=*/true);
         QUrl url(entry.url);
         QString serverName = url.host().isEmpty() ? entry.displayName : url.host();
         m_serverListModel->addServer(serverName, entry.url);
@@ -586,10 +595,10 @@ void ServerManager::updateServerUrl(int index, const QString& newUrl)
     // m_connections, and rebuildConnection reads nothing from it, so
     // order doesn't matter beyond crash-safety.
     auto saved = m_settings->savedServers();
-    if (index < saved.size()) {
-        auto entry = saved[index];
+    if (const int row = m_roster.savedRow(index); row >= 0 && row < saved.size()) {
+        auto entry = saved[row];
         entry.url = url;
-        m_settings->updateServer(index, entry);
+        m_settings->updateServer(row, entry);
     }
 
     // Sidebar tile: show the new host until the server-name state
@@ -926,14 +935,14 @@ void ServerManager::wireConnection(ServerConnection* conn)
     // sticks across restarts. Only the identity fields change; tokens
     // stay as persisted.
     connect(conn, &ServerConnection::identityCorrected, this, [this, conn]() {
-        int idx = m_roster.indexOf(conn);
-        if (idx < 0) return;
+        const int row = m_roster.savedRow(m_roster.indexOf(conn));
+        if (row < 0) return;
         auto servers = m_settings->savedServers();
-        if (idx >= servers.size()) return;
-        auto entry = servers[idx];
+        if (row >= servers.size()) return;
+        auto entry = servers[row];
         entry.userId = conn->userId();
         entry.displayName = conn->displayName();
-        m_settings->updateServer(idx, entry);
+        m_settings->updateServer(row, entry);
     });
 
     // Keep the sidebar's label and tooltip in sync with the server-wide
@@ -994,14 +1003,14 @@ void ServerManager::wireConnection(ServerConnection* conn)
     // and leave "remove and re-add the server" as the only way out.
     connect(conn, &ServerConnection::sessionExpired, this,
         [this, conn](const QString&) {
-            const int idx = m_roster.indexOf(conn);
-            if (idx < 0) return;
+            const int row = m_roster.savedRow(m_roster.indexOf(conn));
+            if (row < 0) return;
             auto saved = m_settings->savedServers();
-            if (idx >= saved.size()) return;
-            if (saved[idx].accessToken.isEmpty()) return;
-            auto entry = saved[idx];
+            if (row >= saved.size()) return;
+            if (saved[row].accessToken.isEmpty()) return;
+            auto entry = saved[row];
             entry.accessToken.clear();
-            m_settings->updateServer(idx, entry);
+            m_settings->updateServer(row, entry);
         });
 
     // The account this connection was for no longer exists. Nothing is left to
@@ -1163,13 +1172,18 @@ void ServerManager::persistCredentials(ServerConnection* conn)
     const QString provider = conn->identityProviderUrl();
     entry.identityProviderUrl = provider.isEmpty() ? m_identityUrl : provider;
 
-    auto saved = m_settings->savedServers();
-    if (index < saved.size()) {
+    // By saved row, not roster index: sign-ins still pending sit in the
+    // roster without a row, and two can finish in either order.
+    if (const int row = m_roster.savedRow(index); row >= 0) {
         // In place. Appending would leave the live token in a duplicate row
         // while the restore path kept reading the dead one from this row.
-        m_settings->updateServer(index, entry);
+        m_settings->updateServer(row, entry);
     } else {
-        m_settings->addServer(entry);
+        m_settings->insertServer(m_roster.markPersisted(index), entry);
+        // The insert shifts the rows below it, and an active server that
+        // was this one could not be saved while it had no row.
+        if (const int active = m_roster.savedRow(m_roster.activeIndex()); active >= 0)
+            m_settings->setActiveServerIndex(active);
     }
 }
 

@@ -29,8 +29,11 @@ template <typename Conn>
 class ServerRoster {
 public:
     struct Hooks {
-        // Drop the sidebar row and the persisted entry for `index`.
+        // Drop the sidebar row for roster `index`.
         std::function<void(int index)> rowRemoved;
+        // Drop saved-servers row `row` (a SAVED row, not a roster index;
+        // only called when the removed connection had one).
+        std::function<void(int row)> savedRowRemoved;
         // Persist the new active index (only called when it moved).
         std::function<void(int index)> persistIndex;
         // Emit activeServerChanged (pointer and/or index moved).
@@ -54,7 +57,36 @@ public:
     Conn* active() const { return m_active; }
     int activeIndex() const { return m_activeIndex; }
 
-    void append(Conn* conn) { m_connections.append(conn); }
+    // `persisted` = this connection already has a row in the saved-servers
+    // list (restored at launch). Connections still signing in do not: the
+    // roster and the saved list are NOT index-aligned while a sign-in is
+    // pending, so saved rows are addressed through savedRow() only.
+    void append(Conn* conn, bool persisted = false)
+    {
+        m_connections.append(conn);
+        m_persisted.append(persisted);
+    }
+
+    // Saved-servers row of roster `index`, or -1 when it has none (yet).
+    // Saved rows keep roster order: row = persisted connections before it.
+    int savedRow(int index) const
+    {
+        if (index < 0 || index >= m_connections.size() || !m_persisted[index]) return -1;
+        int row = 0;
+        for (int i = 0; i < index; ++i) row += m_persisted[i] ? 1 : 0;
+        return row;
+    }
+
+    // Record that roster `index` now has a saved row. Returns the row it
+    // must be INSERTED at to keep roster order (it may have finished
+    // signing in before a server listed above it), or its existing row
+    // when it already had one. -1 for an out-of-range index.
+    int markPersisted(int index)
+    {
+        if (index < 0 || index >= m_connections.size()) return -1;
+        m_persisted[index] = true;
+        return savedRow(index);
+    }
 
     // In-place swap used by rebuildConnection(): same slot, new object.
     // Reports the active change itself so callers can't forget to.
@@ -84,7 +116,9 @@ public:
     {
         if (index < 0 || index >= m_connections.size()) return;
 
+        const int savedRowOfRemoved = savedRow(index);
         Conn* conn = m_connections.takeAt(index);
+        m_persisted.removeAt(index);
 
         Conn* const prevActive = m_active;
         const int prevIndex = m_activeIndex;
@@ -101,6 +135,8 @@ public:
         }
 
         if (hooks.rowRemoved) hooks.rowRemoved(index);
+        if (savedRowOfRemoved >= 0 && hooks.savedRowRemoved)
+            hooks.savedRowRemoved(savedRowOfRemoved);
 
         if (removedActive) {
             // The neighbour that slid into this slot, else the new last
@@ -125,6 +161,7 @@ public:
 
 private:
     QList<Conn*> m_connections;
+    QList<bool> m_persisted;     // parallel to m_connections
     Conn* m_active = nullptr;
     int m_activeIndex = -1;
 };
