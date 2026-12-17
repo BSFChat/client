@@ -5361,10 +5361,9 @@ private slots:
         QVERIFY(ch.value(QStringLiteral("voiceMembers")).toList().isEmpty());
     }
 
-    // Equal sortOrders: the sidebar order must be a total order (name, then
-    // id), or std::sort's unstable path past 16 items reshuffles the list on
-    // every rebuild.
-    void testEqualSortOrdersSortByNameThenId()
+    // Equal sortOrders keep the order the rooms reached the model, on every
+    // rebuild. std::sort is unstable past 16 items and reshuffled them.
+    void testEqualSortOrdersKeepModelOrder()
     {
         RoomListModel model;
         const QString cat = QStringLiteral("!cat:t");
@@ -5372,32 +5371,23 @@ private slots:
         model.updateRoomType(cat, QStringLiteral("category"));
         model.updateRoomName(cat, QStringLiteral("Cat"));
         QStringList expected;
-        // Inserted in reverse so model order is not the answer.
+        // Names deliberately out of alphabetical order: insertion decides.
         for (int i = 29; i >= 0; --i) {
             const QString id = QStringLiteral("!r%1:t").arg(i);
-            const QString name = QStringLiteral("chan-%1").arg(i, 2, 10, QLatin1Char('0'));
             model.ensureRoom(id);
-            model.updateRoomName(id, name);
+            model.updateRoomName(id, QStringLiteral("chan-%1").arg(i));
             model.updateParentId(id, cat);
             model.updateSortOrder(id, 0);
+            expected << id;
         }
-        // Same name, different ids: the id decides.
-        model.ensureRoom(QStringLiteral("!zz:t"));
-        model.updateRoomName(QStringLiteral("!zz:t"), QStringLiteral("chan-00"));
-        model.updateParentId(QStringLiteral("!zz:t"), cat);
-        for (int i = 0; i < 30; ++i) {
-            const QString name = QStringLiteral("chan-%1").arg(i, 2, 10, QLatin1Char('0'));
-            expected << name;
-            if (i == 0) expected << name;
+        for (int round = 0; round < 3; ++round) {
+            const auto groups = model.getCategoriesWithChannels();
+            QCOMPARE(groups.size(), 1);
+            QStringList ids;
+            for (const auto& c : groups[0].toMap().value(QStringLiteral("channels")).toList())
+                ids << c.toMap().value(QStringLiteral("roomId")).toString();
+            QCOMPARE(ids, expected);
         }
-        const auto groups = model.getCategoriesWithChannels();
-        QCOMPARE(groups.size(), 1);
-        const auto channels = groups[0].toMap().value(QStringLiteral("channels")).toList();
-        QStringList names;
-        for (const auto& c : channels) names << c.toMap().value("displayName").toString();
-        QCOMPARE(names, expected);
-        QCOMPARE(channels[0].toMap().value("roomId").toString(), QStringLiteral("!r0:t"));
-        QCOMPARE(channels[1].toMap().value("roomId").toString(), QStringLiteral("!zz:t"));
     }
 
     // ── Last-opened channel per server (util/ChannelRestore.h) ───────────
