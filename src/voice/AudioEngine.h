@@ -179,6 +179,8 @@ signals:
     void peerLevelChanged(const QString& peerId, float level);
     // AudioWorker::captureStalledChanged, forwarded to the GUI thread.
     void captureStalledChanged(bool stalled);
+    // AudioWorker::playbackFailedChanged, forwarded to the GUI thread.
+    void playbackFailedChanged(bool failed);
 
 private:
     // Joins the audio thread (bounded, never terminate()) and disposes of
