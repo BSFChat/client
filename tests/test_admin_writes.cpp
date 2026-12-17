@@ -66,9 +66,13 @@ nlohmann::json role(const char* id, int position)
             {"permissions", "0x480f"}};
 }
 
-nlohmann::json rolesDoc(std::initializer_list<nlohmann::json> roles)
+nlohmann::json rolesDoc(const std::vector<nlohmann::json>& roles)
 {
-    return {{"roles", nlohmann::json(roles)}};
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& r : roles) arr.push_back(r);
+    nlohmann::json doc = nlohmann::json::object();
+    doc["roles"] = arr;
+    return doc;
 }
 
 QJsonArray toArray(const nlohmann::json& doc)
