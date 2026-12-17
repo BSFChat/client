@@ -4,7 +4,12 @@
 
 class MarkdownParser {
 public:
-    // Convert simple markdown to HTML suitable for Qt Rich Text
+    // Convert simple markdown to HTML suitable for Qt Rich Text.
+    //
+    // Code spans, code blocks, [text](url) links and bare http(s) URLs are
+    // cut out first and put back last, so nothing else — emphasis, #channel
+    // links — ever runs inside them: `#include <x>` in a code block is not a
+    // channel, and the `*` in a URL does not italicise its href.
     static QString toHtml(const QString& markdown);
 
     // Promote a body to HTML WITHOUT interpreting markdown: escape it, then
@@ -19,16 +24,14 @@ public:
     // conversion; this is the other half of that pair.
     static QString plainToHtml(const QString& text);
 
-private:
-    static QString processCodeBlocks(const QString& text);
-    static QString processInlineCode(const QString& text);
-    static QString processBold(const QString& text);
-    static QString processItalic(const QString& text);
-    static QString processStrikethrough(const QString& text);
-    static QString processLinks(const QString& text);
-    static QString processBlockQuotes(const QString& text);
-    // Turn `#channel-name` tokens into clickable bsfchat://channel links so
-    // MessageBubble can intercept and switch channel. Runs AFTER explicit
-    // Markdown links so `[#foo](url)` isn't double-linked.
-    static QString processChannelMentions(const QString& text);
+    // plainToHtml, plus bare http(s) URLs made clickable. Still no markdown:
+    // for the m.notice / m.emote bodies that keep their asterisks literal but
+    // whose links should work like anybody else's.
+    static QString plainToLinkedHtml(const QString& text);
+
+    // A bare URL's end, trimmed the way prose punctuation needs: trailing
+    // . , ! ? ; : are dropped, and a closing ")" or "]" only when it has no
+    // opener inside the URL. The same rule as qml/js/LinkExtract.js, so the
+    // link and the preview card agree on where a URL stops.
+    static QString trimUrl(QString url);
 };
