@@ -1816,6 +1816,7 @@ Rectangle {
                         body: model.body
                         formattedBody: model.formattedBody
                         revealedBody: model.revealedBody || ""
+                        previewBody: model.previewBody || ""
                         plainBody: model.plainBody === true
                         timestamp: model.timestamp
                         msgtype: model.msgtype
@@ -1863,9 +1864,21 @@ Rectangle {
                             messageProfileCard.open();
                         }
                         onEditRequested: (targetId, currentBody) => {
-                            messageInput.beginEditing(targetId, currentBody);
+                            // A spoiler message's body holds the hidden text
+                            // unmarked; editableBody wraps it back in
+                            // ||…|| so saving keeps it a spoiler.
+                            var es = serverManager.activeServer;
+                            var editable = (es && es.messageModel)
+                                ? es.messageModel.editableBody(targetId) : "";
+                            messageInput.beginEditing(targetId,
+                                                      editable !== "" ? editable : currentBody);
                         }
                         onReplyRequested: (targetId, body, senderName) => {
+                            // The spoiler-safe text for the reply banner.
+                            var rs = serverManager.activeServer;
+                            var ep = (rs && rs.messageModel)
+                                ? rs.messageModel.eventPreview(targetId) : null;
+                            if (ep && ep.body !== undefined) body = ep.body;
                             var preview = body.length > 80 ? body.substring(0, 80) + "\u2026" : body;
                             messageInput.beginReplying(targetId, senderName, preview);
                         }

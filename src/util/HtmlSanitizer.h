@@ -56,4 +56,18 @@ QString hideSpoilers(const QString& sanitized);
 // The revealed form: each spoiler span gets a tinted background instead.
 QString revealSpoilers(const QString& sanitized);
 
+// Plain-text forms of SANITISED markup that holds a spoiler; both return ""
+// for markup without one (the caller then uses the message's plain body).
+//
+// The plain `body` of a spoiler message carries the hidden text in the clear
+// (it is the fallback for clients without HTML), so anything that shows a
+// message as plain text — a reply quote, a pinned or search preview, the
+// screen-reader sentence, link unfurling — must not read it.
+//
+// spoilerSafeText: each spoiler becomes "[spoiler]".
+QString spoilerSafeText(const QString& sanitized);
+// spoilerEditText: each spoiler's text is wrapped in "||…||", the composer's
+// spoiler syntax, so editing a spoiler message and saving keeps it hidden.
+QString spoilerEditText(const QString& sanitized);
+
 } // namespace bsfchat::client

@@ -100,7 +100,12 @@ public:
         RevealedBodyRole,
         // The stored markup with spoiler spans intact, for C++ callers that
         // re-send it (forward). Not exposed to QML.
-        RawFormattedBodyRole
+        RawFormattedBodyRole,
+        // The body as plain text with any spoiler replaced by "[spoiler]":
+        // what a plain-text view of the message (screen reader, link
+        // unfurling, reply/pin/search previews) may show. Equal to the body
+        // for a message without spoilers.
+        PreviewBodyRole
     };
 
     // Where a row is between "the user pressed Enter" and "the server has
@@ -397,8 +402,12 @@ public:
     // The send failed. The row stays, marked Failed, so the text is not lost
     // and the user can see WHICH message did not go.
     void failLocalEcho(const QString& localId, const QString& reason = {});
-    // Drop a failed echo (the user retried or dismissed it).
+    // Drop a failed echo (the user dismissed it). Emits localEchoDiscarded,
+    // so the connection's outbox forgets it too.
     Q_INVOKABLE void discardLocalEcho(const QString& localId);
+    // A retry: move the echo to the end of the timeline and mark it Sending
+    // again. False when there is no such echo.
+    bool requeueLocalEcho(const QString& localId);
     // Body of a pending/failed echo, for a retry that re-sends the text.
     Q_INVOKABLE QString localEchoBody(const QString& localId) const;
     // What a retry needs to re-send a failed echo the way it was sent:
@@ -536,7 +545,18 @@ public:
     // dataChanged so the UI updates when a user changes their profile.
     void refreshDisplayNames();
 
+    // The text to put in the composer when editing `eventId`: the plain body,
+    // or — for a message with spoilers, whose plain body carries the hidden
+    // text as an unmarked fallback — that text with each spoiler wrapped in
+    // the composer's ||spoiler|| syntax, so saving the edit keeps it hidden.
+    Q_INVOKABLE QString editableBody(const QString& eventId) const;
+
 signals:
+    // An echo got its server event id, by the PUT reply or by its /sync copy
+    // (including a Failed echo whose PUT had in fact landed).
+    void localEchoReconciled(const QString& localId);
+    // The user dismissed a failed echo.
+    void localEchoDiscarded(const QString& localId);
     void countChanged();
     void hasMoreHistoryChanged();
     void loadingHistoryChanged();
@@ -635,6 +655,12 @@ private:
         // reads this instead, and gets 0 rather than a plausible-looking
         // number off the wrong clock.
         qint64 serverTimestamp = 0;
+        // hideSpoilers(formattedBody), cached: data() is called many times per
+        // delegate and hiding is linear in the markup. `hiddenSource` is the
+        // formattedBody the cache was built from; compared by identity
+        // (QString::isSharedWith), so any write to formattedBody misses it.
+        mutable QString hiddenSource;
+        mutable QString hiddenCache;
     };
 
     // Reaction events that arrived before their target message. Keyed by
@@ -751,6 +777,19 @@ private:
     // rendered as highlighted anchors. Reads m_dnCache for display names and
     // m_ownUserId to pick the self-mention style.
     void applyMentionMarkup(MessageEntry& entry) const;
+    // Fill entry's reply quote (sender + preview) from its target row, or
+    // clear it when the target is not loaded. True when anything changed.
+    bool fillReplyQuote(MessageEntry& entry) const;
+    // Re-resolve the reply quote of every row replying to one of `targets`
+    // (a target just arrived, was edited or was removed) and repaint them.
+    void refreshReplyQuotes(const QSet<QString>& targets);
+    // Fold reactions stashed for the row's event id into it. True when any
+    // were applied (the caller repaints ReactionsRole).
+    bool drainPendingReactions(int row);
+    // Event ids redacted while this room is loaded. A redaction is newer than
+    // its target, so scrolling back can deliver the redaction first and the
+    // tombstone or the reaction afterwards; this keeps either from coming back.
+    QSet<QString> m_redactedIds;
     // Row for an event id, or -1. The single accessor for m_indexByEventId so
     // callers can't accidentally reintroduce a scan.
     int rowForEventId(const QString& eventId) const;
@@ -781,6 +820,8 @@ private:
     // the race where /sync delivers the event before the PUT reply lands —
     // without it that ordering renders the message twice.
     int indexOfEchoMatching(const bsfchat::RoomEvent& event) const;
+    // Take the row out (no signals other than the model's own).
+    void removeEchoRow(int row);
     // Adopt a server event id into the echo at `row`, register it for
     // dedupe, and mark the row Confirmed.
     // `serverTsMs` is origin_server_ts when the caller has the event in
