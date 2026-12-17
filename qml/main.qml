@@ -150,6 +150,13 @@ ApplicationWindow {
     // the sidebars, inverting the hierarchy and robbing the accent tints
     // of contrast.
     color: Theme.bg0
+    // Every attached `ToolTip.text:` in the app shares one instance drawn
+    // by the Basic style, which paints it from these two palette roles —
+    // a white box in the dark theme until they were set. (Untrusted text
+    // still goes through PlainToolTip: this colours the box, it does not
+    // make the style's Text plain.)
+    palette.toolTipBase: Theme.bg3
+    palette.toolTipText: Theme.fg0
 
     // Load Geist + Geist Mono from qrc. Variable-weight TTFs; Qt picks the
     // closest axis value off each Text item's `font.weight`. Without these
@@ -608,15 +615,6 @@ ApplicationWindow {
         function onIdentitySessionEnded(reason) { toastWarn(reason); }
         // No OS keychain: sign-ins last until the app quits (ServerSecrets).
         function onCredentialsNotPersisted(message) { toastWarn(message); }
-        // Voice errors from EVERY connection: the call's server is often
-        // not the one being browsed, and its refusals used to go unseen.
-        // Named by server when that is not the one on screen.
-        function onVoiceErrorRaised(serverName, message) {
-            var s = serverManager.activeServer;
-            var here = s && s.serverName === serverName;
-            toastError(here || !serverName ? "Voice: " + message
-                                           : "Voice (" + serverName + "): " + message);
-        }
         function onInviteReceived(serverIndex, roomId, roomName, inviterName, isDirect) {
             root.toastInfo(isDirect
                 ? qsTr("%1 wants to message you. Accept in Direct Messages.").arg(inviterName)
@@ -657,6 +655,10 @@ ApplicationWindow {
             if (!reauthDialog.opened) toastError("Couldn't sign in: " + error);
         }
     }
+    // Upload, save, notification-level, open-file and voice failures:
+    // shared with the mobile shell.
+    ConnectionErrorToasts { toaster: root }
+
     Connections {
         target: serverManager.activeServer
         ignoreUnknownSignals: true
@@ -664,55 +666,8 @@ ApplicationWindow {
         // ServerManager::loginError (ServerManager::onLoginFailed forwards
         // every one), which the block above and the dialog already report;
         // toasting them here as well made one failed sign-in say so twice.
-        function onMediaSendFailed(error) {
-            toastError("Upload failed: " + error);
-        }
-        // Avatar and server-icon uploads reported their failures on
-        // mediaSendFailed until they got a signal of their own, purely to
-        // reach this toast. The toast is unchanged; what changed is that
-        // MessageInput no longer hears them and no longer decrements its
-        // in-flight count for an upload the composer never started.
-        function onAvatarUploadFailed(error) {
-            toastError("Upload failed: " + error);
-        }
-        // "Open this attachment" now downloads the bytes and hands the local
-        // file to the desktop, so it can fail where opening a URL in a browser
-        // could not. Silence would read as "the click did nothing".
-        function onMediaOpenFailed(error) {
-            toastError("Couldn't open that file: " + error);
-        }
         function onMediaSendCompleted() {
             toastSuccess("Upload complete");
-        }
-        // The server refused a notification-level change and ServerConnection
-        // has already put the local value back. The rollback is not visible
-        // to the user who caused it: the context menu it corrects closed on
-        // the click that started this. Without a line here the refusal looks
-        // like a click that did nothing, and the user walks away believing
-        // the channel is muted.
-        function onNotifyLevelFailed(roomId, error) {
-            toastError("Couldn't change notification settings: " + error);
-        }
-        function onStateWriteFailed(kind, status, error) {
-            // ServerSettings has its own inline banner for the cases
-            // where a setting dialog is open. Show a toast for the
-            // "someone clicked Save then wandered away" case, too —
-            // but only then: with the dialog open, both fired.
-            if (root.serverSettingsShowsWriteErrors && !root.channelSettingsOpen) return;
-            var msg;
-            switch (kind) {
-                case "role-assign":     msg = "Couldn't save role assignments"; break;
-                case "server-name":     msg = "Couldn't update server name"; break;
-                case "channel-override": msg = "Couldn't save channel permissions"; break;
-                case "channel-settings": msg = "Couldn't update channel settings"; break;
-                case "server-roles":    msg = "Couldn't save server roles"; break;
-                case "screen-share":    msg = "Couldn't save the screen-share caps"; break;
-                case "pin":             msg = "Couldn't pin or unpin that message"; break;
-                default:                msg = "Save failed";
-            }
-            if (status === 403) msg += " — you don't have permission.";
-            else if (error && error.length > 0) msg += " — " + error;
-            toastError(msg);
         }
     }
 }

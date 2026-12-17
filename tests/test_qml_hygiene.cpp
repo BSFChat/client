@@ -3808,12 +3808,66 @@ private slots:
     // inline banner reports it, and the global toast in main.qml stands down.
     void aFailedAdminWriteIsReportedOnce()
     {
-        const QString shell = withoutComments(readQml(QStringLiteral("/main.qml")));
+        // The toast lives in ConnectionErrorToasts, shared by both shells.
+        const QString shell = withoutComments(readQml(QStringLiteral("/components/ConnectionErrorToasts.qml")));
         const QString handler = blockBody(shell, QStringLiteral(R"(function\s+onStateWriteFailed\b[^{]*\{)"));
         QVERIFY2(handler.contains(QLatin1String("serverSettingsShowsWriteErrors")),
                  "main.qml's stateWriteFailed toast does not defer to the Server Settings banner");
         const QString settings = withoutComments(readQml(QStringLiteral("/components/ServerSettings.qml")));
         QVERIFY(settings.contains(QLatin1String("serverSettingsShowsWriteErrors = visible")));
+    }
+
+    // The attached form, `ToolTip.text:`, renders through the style's one
+    // shared ToolTip, whose Text is AutoText and has no textFormat to set.
+    // It is for the app's own words. A reaction chip listing who reacted, a
+    // server tile showing the server's name and the own-profile block all
+    // bound user- or server-chosen strings to it, so `<img src=…>` in a
+    // display name was fetched by every client that hovered it. Those are
+    // PlainToolTips; this keeps the next one from going back.
+    void attachedToolTipsCarryNoUserText()
+    {
+        const QStringList qmlFiles = filesUnder(QStringLiteral(BSFCHAT_QML_DIR),
+                                                QStringLiteral("*.qml"));
+        QVERIFY2(!qmlFiles.isEmpty(), "no QML files found under BSFCHAT_QML_DIR");
+        static const QRegularExpression attached(
+            QStringLiteral(R"(^([ \t]*)ToolTip\.text\s*:)"),
+            QRegularExpression::MultilineOption);
+        static const QRegularExpression userText(QStringLiteral(
+            R"(\bmodel\.|\b(displayName|userId|senderDisplayName|emoji|entry|roomName|activeRoomName|topic)\b)"));
+        QStringList offenders;
+        int checked = 0;
+        for (const QString& path : qmlFiles) {
+            const QString src = commentsBlanked(readAll(path));
+            for (auto it = attached.globalMatch(src); it.hasNext();) {
+                const auto m = it.next();
+                const qsizetype indent = m.capturedLength(1);
+                // The binding: its own line, plus every following line
+                // indented deeper than it (a block or a wrapped ternary).
+                qsizetype end = src.indexOf(QLatin1Char('\n'), m.capturedEnd());
+                while (end >= 0) {
+                    const qsizetype next = src.indexOf(QLatin1Char('\n'), end + 1);
+                    const QString line = src.mid(end + 1, (next < 0 ? src.size() : next) - end - 1);
+                    if (line.trimmed().isEmpty()) break;
+                    qsizetype ws = 0;
+                    while (ws < line.size() && line.at(ws).isSpace()) ++ws;
+                    if (ws <= indent) break;
+                    end = next;
+                }
+                const QString expr = src.mid(m.capturedEnd(),
+                                             (end < 0 ? src.size() : end) - m.capturedEnd());
+                ++checked;
+                if (userText.match(expr).hasMatch())
+                    offenders << QStringLiteral("%1:%2: ToolTip.text:%3")
+                                     .arg(QFileInfo(path).fileName())
+                                     .arg(lineOf(src, m.capturedStart()))
+                                     .arg(expr.simplified().left(60));
+            }
+        }
+        QVERIFY2(checked > 20, "the scan found almost no attached tooltips; is the regex broken?");
+        QVERIFY2(offenders.isEmpty(),
+                 qPrintable(QStringLiteral(
+                     "attached ToolTip.text bound to user- or server-chosen text "
+                     "(use PlainToolTip):\n  ") + offenders.join(QStringLiteral("\n  "))));
     }
 
 private:

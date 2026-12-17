@@ -237,6 +237,23 @@ Item {
                 // assembled by hand falls out of the source order.
                 model: threadPanel.threadModel
 
+                // Opens on the newest reply and follows new ones while the
+                // reader is at the end (or has just replied). It opened at
+                // the root and never moved, so a long thread's latest
+                // replies, the reader's own included, landed out of sight.
+                property bool followEnd: true
+                function _toEndSoon() {
+                    Qt.callLater(function() {
+                        if (threadList.followEnd) threadList.positionViewAtEnd();
+                    });
+                }
+                onModelChanged: { followEnd = true; _toEndSoon(); }
+                onCountChanged: _toEndSoon()
+                onContentHeightChanged: _toEndSoon()
+                onHeightChanged: _toEndSoon()
+                onMovementStarted: followEnd = false
+                onMovementEnded: followEnd = atYEnd
+
                 footer: Column {
                     width: ListView.view ? ListView.view.width : 0
                     topPadding: Theme.sp.s5
@@ -762,5 +779,8 @@ Item {
         }
         s.sendThreadReply(rootEventId, body, rich.html, rich.uids);
         composerField.text = "";
+        // Your own reply is the one thing you certainly want to see land.
+        threadList.followEnd = true;
+        threadList._toEndSoon();
     }
 }

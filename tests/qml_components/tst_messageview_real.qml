@@ -314,4 +314,213 @@ TestCase {
         }, 5000, "after growing past the viewport the newest row ends at "
                  + rowBottomInViewport(lv, lv.count - 1));
     }
+
+    // ── 3. opening a busy channel ────────────────────────────────────
+
+    // Every point of the viewport must be covered by a row, and every such
+    // row must actually be PAINTED. Returns "" or what is wrong.
+    function holes(lv) {
+        var edge = lv.contentY, end = lv.contentY + lv.height;
+        var rows = [];
+        for (var i = 0; i < lv.count; ++i) {
+            var it = lv.itemAtIndex(i);
+            if (it && it.y + it.height > edge + 1 && it.y < end - 1)
+                rows.push({ i: i, it: it });
+        }
+        if (rows.length === 0) return "no rows at all in the viewport";
+        var y = Math.max(edge, lv.originY);
+        for (var k = 0; k < rows.length; ++k) {
+            var r = rows[k];
+            if (r.it.y > y + lv.spacing + 1)
+                return "hole above row " + r.i + " of " + (r.it.y - y) + "px";
+            if (conn().coloursIn(r.it) < 2)
+                return "row " + r.i + " at " + (r.it.y - edge) + " is not painted ("
+                     + rows.length + " rows in view)";
+            y = r.it.y + r.it.height;
+        }
+        if (y < end - 2) return "hole of " + (end - y) + "px under the last row";
+        return "";
+    }
+
+    // How much of the viewport is covered by rows that are painted, 0..1.
+    function paintedCoverage(lv) {
+        var edge = lv.contentY, end = lv.contentY + lv.height, px = 0;
+        for (var i = 0; i < lv.count; ++i) {
+            var it = lv.itemAtIndex(i);
+            if (!it) continue;
+            var top = Math.max(it.y, edge), bottom = Math.min(it.y + it.height, end);
+            if (bottom > top && conn().coloursIn(it) >= 2) px += bottom - top;
+        }
+        return px / lv.height;
+    }
+
+    function enterRoom(id) {
+        // ServerConnection::setActiveRoom's order: clear, announce, replay.
+        conn().clearMessages();
+        conn().activeRoomId = id;
+    }
+
+    function test_f_first_open_paints_every_row_data() {
+        return [
+            { tag: "cache4", cached: 4, first: 5, second: 37 },
+            { tag: "cache4slow", cached: 4, first: 30, second: 120 },
+            { tag: "cache4fast", cached: 4, first: 0, second: 0 },
+            { tag: "cache12", cached: 12, first: 5, second: 37 },
+            { tag: "cold", cached: 0, first: 5, second: 37 },
+            { tag: "short4", cached: 4, short: true, first: 5, second: 37 },
+            { tag: "short4slow", cached: 4, short: true, first: 30, second: 120 },
+            { tag: "short4fast", cached: 4, short: true, first: 2, second: 10 }
+        ];
+    }
+    function test_f_first_open_paints_every_row(d) {
+        var lv = timeline();
+        enterRoom("!busy-" + d.tag + ":x");
+        if (d.cached > 0) {
+            if (d.short) conn().appendShort(d.cached); else conn().appendLive(d.cached);
+        }
+        conn().setServerHistory(80, d.second);
+        wait(d.first);
+        conn().prependHistory(30);
+        // Every frame from here on is one the user sees.
+        var bad = "";
+        for (var f = 0; f < 30 && bad === ""; ++f) {
+            wait(10);
+            if (lv.opacity > 0.5) {
+                // Render first: a grab polishes, so the geometry read below
+                // is the geometry of a frame that was actually drawn.
+                conn().coloursIn(lv);
+                // Mostly drawn, frame by frame. (Not gap-free: a row can
+                // resolve its real height one frame after the prepend that
+                // created it, and that is not what this is about. The bug
+                // was a viewport with one row or none in it.)
+                var c = paintedCoverage(lv);
+                if (c < 0.6)
+                    bad = "frame " + f + " (count " + lv.count + "): only "
+                        + Math.round(c * 100) + "% of the viewport drawn";
+            }
+        }
+        tryVerify(function() { return lv.count >= d.cached + 30; });
+        wait(900);
+        console.log(d.tag, "count", lv.count, "loads", conn().loadOlderCalls(),
+                    "cY", lv.contentY, "oY", lv.originY, "cH", lv.contentHeight,
+                    "tm", lv.topMargin, "h", lv.height);
+        compare(bad, "");
+        compare(holes(lv), "");
+        verify(Math.abs(rowBottomInViewport(lv, lv.count - 1) - lv.height) < 2,
+               "opened " + (rowBottomInViewport(lv, lv.count - 1) - lv.height)
+               + "px away from the newest message");
+        compare(conn().loadOlderCalls(), 0, "opening a channel is not a scroll to the top");
+    }
+
+    // The open as ServerConnection really runs it: the cached window lands
+    // synchronously, then an OPEN fill puts each /messages page in as it
+    // arrives (MessageModel::absorbHistoryPage) and announces
+    // olderMessagesLoaded only once, at the end.
+    function test_g_open_fill_pages_paint_data() {
+        return [
+            { tag: "4+30+50", cached: 4, pages: [30, 50], gaps: [5, 37] },
+            { tag: "4+30+50slow", cached: 4, pages: [30, 50], gaps: [30, 60] },
+            { tag: "2+50+50", cached: 2, pages: [50, 50], gaps: [5, 20] },
+            { tag: "8+30+50", cached: 8, pages: [30, 50], gaps: [5, 37] },
+            { tag: "s4+30+50", cached: 4, short: true, pages: [30, 50], gaps: [5, 37] },
+            { tag: "s4+30+50b", cached: 4, short: true, pages: [30, 50], gaps: [2, 10] },
+            { tag: "s4+30+50c", cached: 4, short: true, pages: [30, 50], gaps: [16, 40] },
+            { tag: "s1+30+50", cached: 1, short: true, pages: [30, 50], gaps: [5, 37] },
+            { tag: "s4+30", cached: 4, short: true, pages: [30], gaps: [5] }
+        ];
+    }
+    function test_g_open_fill_pages_paint(d) {
+        var lv = timeline();
+        enterRoom("!fill-" + d.tag + ":x");
+        if (d.short) conn().appendShort(d.cached); else conn().appendLive(d.cached);
+        conn().setLoadingHistory(true);
+        var total = d.cached;
+        for (var p = 0; p < d.pages.length; ++p) {
+            wait(d.gaps[p]);
+            conn().prependHistory(d.pages[p], false);
+            total += d.pages[p];
+        }
+        conn().setLoadingHistory(false);
+        conn().announceOlderLoaded();
+        tryVerify(function() { return lv.count >= total; });
+        wait(900);
+        console.log(d.tag, "count", lv.count, "cY", lv.contentY, "oY", lv.originY,
+                    "cH", lv.contentHeight, "tm", lv.topMargin, "h", lv.height,
+                    "op", lv.opacity);
+        compare(holes(lv), "");
+        verify(Math.abs(rowBottomInViewport(lv, lv.count - 1) - lv.height) < 2,
+               "opened " + (rowBottomInViewport(lv, lv.count - 1) - lv.height)
+               + "px away from the newest message");
+    }
+
+    // ── 4. the reader's own scrolling ────────────────────────────────
+
+    function settleAtEnd(lv) {
+        tryVerify(function() {
+            return lv.opacity > 0.99 && !lv.moving
+                && Math.abs(rowBottomInViewport(lv, lv.count - 1) - lv.height) < 2;
+        }, 5000, "never settled at the newest message");
+        wait(300);
+    }
+
+    // One wheel notch up from the bottom moves less than the "near the
+    // bottom" tolerance. It used to re-pin on release, and the next reflow
+    // (here: a message arriving) put the reader straight back at the end.
+    function test_h_one_wheel_notch_up_is_not_undone() {
+        var lv = timeline();
+        enterRoom("!wheel:x");
+        conn().appendLive(40);
+        settleAtEnd(lv);
+        var endY = lv.contentY;
+        mouseWheel(lv, lv.width / 2, lv.height / 2, 0, 120);
+        tryVerify(function() { return !lv.moving; }, 3000);
+        var y = lv.contentY;
+        verify(y < endY - 1, "the notch did not move the view (" + y + " vs " + endY + ")");
+        conn().appendLive(1);
+        wait(500);
+        verify(lv.contentY < endY,
+               "a reflow pulled the reader back to the end: " + lv.contentY
+               + " (was " + y + ", end " + endY + ")");
+        // Wheeling back DOWN into the end band is reaching the end: that
+        // re-pins, and the next message is followed.
+        for (var i = 0; i < 6; ++i) {
+            mouseWheel(lv, lv.width / 2, lv.height / 2, 0, -120);
+            wait(30);
+        }
+        tryVerify(function() { return !lv.moving; }, 3000);
+        conn().appendLive(1);
+        tryVerify(function() {
+            return Math.abs(rowBottomInViewport(lv, lv.count - 1) - lv.height) < 2;
+        }, 3000, "back at the end, a new message was not followed");
+    }
+
+    // Scrolled up to the top, a page of older messages lands above the
+    // reader: the row they were reading stays where it was on screen.
+    function test_i_back_pagination_keeps_the_reader_in_place() {
+        var lv = timeline();
+        enterRoom("!page:x");
+        conn().appendLive(40);
+        conn().setServerHistory(50, 700);
+        settleAtEnd(lv);
+        for (var i = 0; i < 80 && conn().loadOlderCalls() === 0; ++i) {
+            mouseWheel(lv, lv.width / 2, lv.height / 2, 0, 360);
+            wait(20);
+        }
+        verify(conn().loadOlderCalls() > 0, "scrolling to the top never asked for more: cY "
+               + lv.contentY + " oY " + lv.originY + " more " + conn().messageModel.hasMoreHistory
+               + " loading " + conn().messageModel.loadingHistory + " follow " + lv.followEnd);
+        tryVerify(function() { return !lv.moving; }, 3000);
+        var idx = lv.indexAt(lv.width / 2, lv.contentY + lv.height / 2);
+        var it = lv.itemAtIndex(idx);
+        verify(it !== null);
+        var eid = it.bubble.eventId, off = it.y - lv.contentY;
+        var before = lv.count;
+        tryVerify(function() { return lv.count > before; }, 3000, "the page never landed");
+        wait(300);
+        var now = conn().messageModel.indexForEventId(eid);
+        var it2 = lv.itemAtIndex(now);
+        verify(it2 !== null, "the row being read is no longer laid out");
+        verify(Math.abs((it2.y - lv.contentY) - off) < 2,
+               "the row being read moved from " + off + " to " + (it2.y - lv.contentY));
+    }
 }

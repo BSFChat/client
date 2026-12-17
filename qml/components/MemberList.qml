@@ -159,18 +159,21 @@ Rectangle {
                              && (serverManager.activeServer.activeRoomId || "") !== ""
                     Layout.alignment: Qt.AlignVCenter
 
-                    ToolTip.visible: addMemberMouse.containsMouse
-                    ToolTip.delay: 400
                     // Names the account in the locked case, for the same
                     // reason the gear's tooltip does: hovering the thing that
                     // is not working is the cheapest possible step, and
                     // "which account am I?" is the question the 2026-09-20
                     // incident turned on.
-                    ToolTip.text: addMemberIcon.unlocked
-                        ? "Add a member to this channel"
-                        : ("Add a member — not available to "
-                           + (serverManager.activeServer
-                              ? serverManager.activeServer.userId : ""))
+                    // Plain text: it carries the account's user id.
+                    PlainToolTip {
+                        visible: addMemberMouse.containsMouse
+                        delay: 400
+                        text: addMemberIcon.unlocked
+                            ? "Add a member to this channel"
+                            : ("Add a member — not available to "
+                               + (serverManager.activeServer
+                                  ? serverManager.activeServer.userId : ""))
+                    }
 
                     // Icon.qml ignores itself, because an icon is normally
                     // ornament inside a named control. Here the icon IS the

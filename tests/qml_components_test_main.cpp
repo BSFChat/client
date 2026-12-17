@@ -50,12 +50,17 @@
 // The stubs are the ENVIRONMENT. The component is not stubbed.
 #include <QtQuickTest>
 
+#include <QImage>
 #include <QMap>
 #include <QObject>
 #include <QQmlContext>
 #include <QQmlEngine>
+#include <QQuickItem>
+#include <QQuickWindow>
 #include <QString>
+#include <QTimer>
 #include <QHash>
+#include <QSet>
 #include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
@@ -288,12 +293,21 @@ public:
     // does any work, because none of the behaviour under measurement is on
     // the far side of one — MessageView's timeline geometry is decided
     // entirely by the model's row count and the view's own bookkeeping.
-    Q_INVOKABLE void loadOlderMessages(const QString& = {}, int = 0)
+    // One argument, as on ServerConnection. With history left on the fake
+    // server (setServerHistory) it answers the way the real one does: later,
+    // as one prepend followed by olderMessagesLoaded.
+    Q_INVOKABLE void loadOlderMessages(int limit = 50)
     {
         ++m_loadOlderCalls;
+        if (m_serverHistory <= 0) return;
+        m_messageModel->setLoadingHistory(true);
+        QTimer::singleShot(m_historyDelayMs, this, [this, limit] {
+            m_messageModel->setLoadingHistory(false);
+            prependHistory(qMin(limit, m_serverHistory));
+        });
     }
     Q_INVOKABLE void fillHistoryForViewport(const QString& = {}, int = 0) {}
-    Q_INVOKABLE void markRoomRead(const QString& = {}) {}
+    Q_INVOKABLE void markRoomRead(const QString& = {}, qint64 = 0) {}
     Q_INVOKABLE void noteTimelineVisible(bool = true) {}
     Q_INVOKABLE void setTimelineAtBottom(bool v) { m_timelineAtBottom = v; }
     Q_INVOKABLE void togglePinnedEvent(const QString& = {}) {}
@@ -423,9 +437,75 @@ public:
         }
     }
 
+    // ── history, as the server hands it out ────────────────────────────
+    //
+    // Real events with real timestamps, newest last, so a test can open a
+    // channel the way the app does: a few rows from the cache, then the
+    // /messages pages PREPENDED under them while the view is still settling.
+    Q_INVOKABLE void setServerHistory(int rows, int delayMs)
+    {
+        m_serverHistory = rows;
+        m_historyDelayMs = delayMs;
+        m_messageModel->setPrevBatchToken(rows > 0 ? QStringLiteral("t")
+                                                   : QString());
+    }
+    Q_INVOKABLE void prependHistory(int n, bool announce = true)
+    {
+        QVector<bsfchat::RoomEvent> page;
+        for (int i = 0; i < n; ++i)
+            page.prepend(historyEvent(--m_oldestSeq));
+        m_serverHistory = qMax(0, m_serverHistory - n);
+        m_messageModel->setPrevBatchToken(
+            m_serverHistory > 0 ? QStringLiteral("t") : QString());
+        m_messageModel->prependEvents(page, m_userId);
+        if (announce) emit olderMessagesLoaded();
+    }
+    Q_INVOKABLE void setLoadingHistory(bool on) { m_messageModel->setLoadingHistory(on); }
+    Q_INVOKABLE void announceOlderLoaded() { emit olderMessagesLoaded(); }
+    // One-line rows: a cached window this short leaves the view slack.
+    Q_INVOKABLE void appendShort(int n)
+    {
+        for (int i = 0; i < n; ++i) {
+            auto ev = historyEvent(m_newestSeq++);
+            ev.content.data["body"] = "short " + std::to_string(m_newestSeq);
+            m_messageModel->appendEvent(ev, m_userId);
+        }
+    }
+    Q_INVOKABLE void appendLive(int n)
+    {
+        for (int i = 0; i < n; ++i)
+            m_messageModel->appendEvent(historyEvent(m_newestSeq++), m_userId);
+    }
+    // `body` empty renders the stock text; `mxc` non-empty makes it an image.
+    Q_INVOKABLE void appendImage(const QString& name, const QString& mxc)
+    {
+        auto ev = historyEvent(m_newestSeq++);
+        ev.content.data = {{"msgtype", "m.image"}, {"body", name.toStdString()},
+                           {"url", mxc.toStdString()}};
+        m_messageModel->appendEvent(ev, m_userId);
+    }
+    // How many different colours the window shows inside `item`'s rect. A row
+    // the view laid out but left culled is a hole on screen that no geometry
+    // read can see; a blank rect has exactly one.
+    Q_INVOKABLE int coloursIn(QQuickItem* item) const
+    {
+        if (!item || !item->window()) return 0;
+        const QImage img = item->window()->grabWindow();
+        const QRectF r = item->mapRectToScene(item->boundingRect());
+        const QRect px = r.toAlignedRect().intersected(img.rect());
+        QSet<QRgb> seen;
+        for (int y = px.top(); y <= px.bottom(); ++y)
+            for (int x = px.left(); x <= px.right(); ++x)
+                seen.insert(img.pixel(x, y));
+        return seen.size();
+    }
+
     Q_INVOKABLE void clearMessages()
     {
         m_messageModel->clear();
+        m_messageModel->setLoadingHistory(false);
+        m_serverHistory = 0;
+        m_oldestSeq = m_newestSeq = 100000;
         m_echoSeq = 0;
     }
 
@@ -581,6 +661,7 @@ signals:
     void messageReceived(const QString& roomId, const QString& senderDisplayName,
                          const QString& body, const QString& eventId,
                          bool mentionsMe);
+    void olderMessagesLoaded();
     void micLevelChanged();
     void peerLevelChanged(const QString& userId);
     void membersStatusChanged();
@@ -607,6 +688,28 @@ private:
     int m_echoSeq = 0;
     int m_loadOlderCalls = 0;
     bool m_timelineAtBottom = false;
+    static bsfchat::RoomEvent historyEvent(int seq)
+    {
+        static const char* senders[] = {"@ann:x", "@bob:x", "@cyn:x"};
+        std::string body = "history " + std::to_string(seq);
+        // Rows of very different heights: the estimate a ListView makes for
+        // the rows it has not built is wrong in both directions.
+        if (seq % 5 == 0)
+            for (int i = 0; i < 12; ++i) body += " and some more wrapped words";
+        if (seq % 11 == 0)
+            for (int i = 0; i < 14; ++i) body += "\nline " + std::to_string(i);
+        bsfchat::RoomEvent ev;
+        ev.event_id = "$h" + std::to_string(seq);
+        ev.sender = senders[(seq / 3) % 3];
+        ev.type = std::string(bsfchat::event_type::kRoomMessage);
+        ev.origin_server_ts = 1700000000000LL + seq * 600000LL;
+        ev.content.data = {{"msgtype", "m.text"}, {"body", body}};
+        return ev;
+    }
+    int m_serverHistory = 0;
+    int m_historyDelayMs = 0;
+    int m_oldestSeq = 100000;
+    int m_newestSeq = 100000;
     bool m_canSend = true;
     int m_sendCalls = 0;
     QString m_lastSentBody;

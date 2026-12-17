@@ -910,17 +910,20 @@ Rectangle {
                     visible: !!serverManager.activeServer
                     Layout.alignment: Qt.AlignVCenter
 
-                    ToolTip.visible: settingsGearMouse.containsMouse
-                    ToolTip.delay: 400
                     // Names the account in the tooltip as well as in the modal.
                     // Hovering the thing that is not working is the cheapest
                     // possible step, and "which account am I?" is the question
                     // the incident turned on.
-                    ToolTip.text: settingsGear.unlocked
-                        ? "Server Settings"
-                        : ("Server Settings — not available to "
-                           + (serverManager.activeServer
-                              ? serverManager.activeServer.userId : ""))
+                    // Plain text: it carries the account's user id.
+                    PlainToolTip {
+                        visible: settingsGearMouse.containsMouse
+                        delay: 400
+                        text: settingsGear.unlocked
+                            ? "Server Settings"
+                            : ("Server Settings — not available to "
+                               + (serverManager.activeServer
+                                  ? serverManager.activeServer.userId : ""))
+                    }
 
                     // Icon.qml ignores every icon, on the grounds that an
                     // icon is ornament inside a named control. This one is
@@ -2693,12 +2696,15 @@ Rectangle {
                     // Hovering the block gives the un-elided id without
                     // opening anything. The menu below is the one-click answer;
                     // this is the zero-click one, and it costs nothing.
-                    ToolTip.visible: userInfoMouse.containsMouse
-                    ToolTip.delay: 600
-                    ToolTip.text: serverManager.activeServer
-                        ? (serverManager.activeServer.displayName + "\n"
-                           + serverManager.activeServer.userId)
-                        : ""
+                    // Plain text: a display name is whatever its owner typed.
+                    PlainToolTip {
+                        visible: userInfoMouse.containsMouse && text !== ""
+                        delay: 600
+                        text: serverManager.activeServer
+                            ? (serverManager.activeServer.displayName + "\n"
+                               + serverManager.activeServer.userId)
+                            : ""
+                    }
 
                     MouseArea {
                         id: userInfoMouse
@@ -3504,7 +3510,7 @@ Rectangle {
         id: deleteChannelConfirm
         parent: Overlay.overlay
         anchors.centerIn: Overlay.overlay
-        width: 400
+        width: Math.min(400, (parent ? parent.width : 400) - 32)
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         padding: Theme.sp.s7
@@ -3991,7 +3997,7 @@ Rectangle {
         id: newDmPrompt
         parent: Overlay.overlay
         anchors.centerIn: Overlay.overlay
-        width: 400
+        width: Math.min(400, (parent ? parent.width : 400) - 32)
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         padding: Theme.sp.s7

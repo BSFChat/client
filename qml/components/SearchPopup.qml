@@ -364,8 +364,7 @@ Popup {
                     return modelData.roomName
                         ? qsTr("%1 in %2: %3, %4").arg(modelData.sender)
                               .arg((modelData.isDirect ? "" : "#") + modelData.roomName)
-                              .arg(modelData.roomName).arg(modelData.body)
-                              .arg(when)
+                              .arg(modelData.body).arg(when)
                         : qsTr("%1: %2, %3").arg(modelData.sender)
                               .arg(modelData.body).arg(when);
                 }
