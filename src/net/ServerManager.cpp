@@ -87,6 +87,10 @@ ServerManager::ServerManager(Settings* settings, QObject* parent)
         if (row >= 0) m_settings->setActiveServerIndex(row);
     };
     m_roster.hooks.activeChanged = [this]() {
+        // Before anything hears about the change: only the server on screen
+        // may treat its open room as read (ServerConnection::isViewingRoom).
+        for (auto* c : m_roster.connections())
+            if (c) c->setForegroundServer(c == m_roster.active());
         emit activeServerChanged();
         // Open the channel the user last had open on the server they just
         // switched to. Without this the only thing that ever restored a

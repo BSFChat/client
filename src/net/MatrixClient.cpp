@@ -1592,15 +1592,30 @@ void MatrixClient::setTyping(const QString& roomId, const QString& userId,
     });
 }
 
-void MatrixClient::sendReadMarker(const QString& roomId)
+void MatrixClient::sendReadMarker(const QString& roomId, const QString& eventId,
+                                  std::function<void(bool ok, bool transient)> done)
 {
     QString path = QString::fromUtf8(bsfchat::api_path::kRoomPrefix)
                    + QUrl::toPercentEncoding(roomId) + "/read_marker";
 
+    // A named event: the server moves the marker to THAT event (never back).
     // Empty body — server marks current max position as read for this user.
-    auto* reply = makeRequest("POST", path, "{}");
-    connect(reply, &QNetworkReply::finished, this, [reply, roomId]() {
+    QByteArray body = "{}";
+    if (!eventId.isEmpty())
+        body = QByteArray::fromStdString(
+            json{{"m.fully_read", eventId.toStdString()}}.dump());
+    auto* reply = makeRequest("POST", path, body);
+    connect(reply, &QNetworkReply::finished, this, [reply, roomId, done]() {
         reply->deleteLater();
+        if (done) {
+            const int code =
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const bool ok = reply->error() == QNetworkReply::NoError;
+            const bool transient = !ok
+                && reply->error() != QNetworkReply::OperationCanceledError
+                && (code == 0 || code == 429 || code >= 500);
+            done(ok, transient);
+        }
         // The result is not acted on — the server pushes the new count via
         // sync and there is nothing useful to retry here — but it IS logged.
         // This was previously a silent fire-and-forget, which meant a read
