@@ -124,6 +124,13 @@ public:
                           const QString& formattedBody,
                           const QStringList& mentionedUserIds);
     void sendRoomEvent(const QString& roomId, const QString& eventType, const QByteArray& content);
+    // Re-send a message whose PUT failed: the content as first sent (mentions,
+    // formatting, relations and all) under the SAME transaction id, which the
+    // server dedupes on. Reported on the same signals under the same id. False
+    // when `txnId` is unknown (accepted, or forgotten).
+    bool resendMessage(const QString& txnId);
+    // Drop the kept content of a failed send nobody will retry.
+    void forgetMessage(const QString& txnId);
     // sendRoomEvent, but the caller hears the outcome: exactly one of the two
     // callbacks runs. For sends whose success the caller must know about (an
     // upload's message event), where a silent failure would look like success.
@@ -859,8 +866,16 @@ private:
                         const QString& txnId,
                         std::function<void(const QString& eventId)> onAccepted,
                         std::function<void(const QString& reason)> onFailed);
+    // `reuseTxnId` re-sends under an existing transaction id (resendMessage).
     QString putRoomMessage(const QString& roomId, const nlohmann::json& content,
-                           QStringView txnPrefix);
+                           QStringView txnPrefix, const QString& reuseTxnId = {});
+    // Content of every m.room.message PUT the server has not accepted yet,
+    // by transaction id: in flight, or failed and awaiting a retry.
+    struct OutgoingMessage {
+        QString roomId;
+        nlohmann::json content;
+    };
+    QHash<QString, OutgoingMessage> m_outgoing;
 
     // POST /_matrix/media/v3/ticket for one object, feeding the reply back
     // into m_mediaTickets. Driven by MediaTicketCache::mintRequested.

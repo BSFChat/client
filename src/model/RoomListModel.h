@@ -178,6 +178,7 @@ signals:
 
 private:
     int findRoom(const QString& roomId) const;
+    bool channelSortsBefore(int a, int b) const;
     void scheduleActivityBump();
     int m_activityGeneration = 0;
     bool m_activityBumpQueued = false;

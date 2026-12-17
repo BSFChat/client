@@ -31,6 +31,12 @@ Item {
     // hidden spoiler (model role revealedBody). Per row, not persisted.
     property string revealedBody: ""
     property bool spoilersRevealed: false
+    // The body as plain text with any spoiler replaced by "[spoiler]" (model
+    // role previewBody). The plain `body` of a spoiler message carries the
+    // hidden text in the clear, so the spoken sentence and link unfurling
+    // read this instead. Falls back to `body` when unset.
+    property string previewBody: ""
+    readonly property string _safeBody: previewBody !== "" ? previewBody : body
     // The model's plainBody role: formattedBody is nothing but the escaped
     // body (no markdown, links, mentions or sender formatting), so the body
     // can be shown as plain text without changing a pixel of meaning.
@@ -171,7 +177,7 @@ Item {
     // reader handed "<span style=…>" reads the markup out.
     readonly property string _spokenSaid: {
         var who = bubble.senderDisplayName;
-        var cap = bubble.body;
+        var cap = bubble._safeBody;
         switch (bubble.msgtype) {
         case "m.image":
             return bubble.mediaFileName !== ""
@@ -265,7 +271,7 @@ Item {
         if (bubble.msgtype !== "m.text") return [];
         // Balanced parentheses stay in the URL (wiki links), prose
         // punctuation at the end does not — see js/LinkExtract.js.
-        return LinkExtract.previewUrls(bubble.body, 2);
+        return LinkExtract.previewUrls(bubble._safeBody, 2);
     }
 
     implicitHeight: contentLayout.implicitHeight + (showSender ? Theme.sp.s7 : 2)
@@ -1782,7 +1788,13 @@ Item {
                             link.substring("bsfchat://user/".length));
                         bubble.userLinkClicked(uid, uid);
                     } else {
-                        linkOpener.open(link, bubble.formattedBody);
+                        // The markup on screen — after a reveal that is
+                        // revealedBody, where a link inside a spoiler is
+                        // visible; formattedBody has it hidden, and the
+                        // spoofed-link check could not see its text.
+                        linkOpener.open(link, bubble.spoilersRevealed
+                                              && bubble.revealedBody !== ""
+                                              ? bubble.revealedBody : bubble.formattedBody);
                     }
                 }
                 MouseArea {

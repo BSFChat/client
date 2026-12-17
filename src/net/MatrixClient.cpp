@@ -596,17 +596,23 @@ static QString mediaFailureText(const QNetworkReply* reply, const QByteArray& da
 // mentions. Only what cannot be sent at all is refused, and it is refused with
 // the reason in the failed row rather than dropped.
 QString MatrixClient::putRoomMessage(const QString& roomId, const json& content,
-                                     QStringView txnPrefix)
+                                     QStringView txnPrefix, const QString& reuseTxnId)
 {
-    const QString txnId = bsfchat::client::msgcontent::nextTxnId(txnPrefix);
+    const QString txnId = reuseTxnId.isEmpty()
+        ? bsfchat::client::msgcontent::nextTxnId(txnPrefix) : reuseTxnId;
     const auto decision = bsfchat::net::msglimit::planSend(
         content, m_maxBodyBytes, m_maxFormattedBytes, m_maxUploadBytes);
+
+    // Kept until the server accepts it, so a retry can re-send exactly this
+    // content under exactly this transaction id (resendMessage).
+    m_outgoing.insert(txnId, OutgoingMessage{roomId, content});
 
     const auto reportBoth = [this, txnId](const QString& why) {
         emit sendMessageError(why);
         emit messageSendFailed(txnId, why);
     };
     const auto reportAccepted = [this, txnId](const QString& eventId) {
+        m_outgoing.remove(txnId);
         emit messageSent(eventId);
         emit messageSendAccepted(txnId, eventId);
     };
@@ -840,6 +846,23 @@ QString MatrixClient::forwardMessage(const QString& destRoomId, const QString& b
         body, sourceFormattedBody, sourceChannelName, sourceSenderName,
         sourceServerUrl, sourceRoomId, sourceEventId);
     return putRoomMessage(destRoomId, content, u"f");
+}
+
+bool MatrixClient::resendMessage(const QString& txnId)
+{
+    const auto it = m_outgoing.constFind(txnId);
+    if (it == m_outgoing.cend()) return false;
+    const OutgoingMessage msg = it.value();
+    // The SAME transaction id: if the first PUT reached the server after all
+    // (a timeout, a lost reply), the server answers with the event it already
+    // has instead of posting the message a second time.
+    putRoomMessage(msg.roomId, msg.content, {}, txnId);
+    return true;
+}
+
+void MatrixClient::forgetMessage(const QString& txnId)
+{
+    m_outgoing.remove(txnId);
 }
 
 void MatrixClient::sendRoomEvent(const QString& roomId, const QString& eventType, const QByteArray& content)

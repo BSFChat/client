@@ -43,7 +43,24 @@ QString renderBodyHtml(const QString& body, const QString& msgtype)
 {
     if (body.isEmpty() || isMediaMsgtype(msgtype)) return {};
     return msgtype == QLatin1String("m.text") ? MarkdownParser::toHtml(body)
-                                              : MarkdownParser::plainToHtml(body);
+                                              : MarkdownParser::plainToLinkedHtml(body);
+}
+
+// The text a plain-text view of a message may show: the body, unless the
+// message holds a spoiler — then the body (whose fallback carries the hidden
+// text in the clear) is not used, and the markup is flattened with each
+// spoiler as "[spoiler]".
+QString previewTextOf(const QString& body, const QString& formattedBody)
+{
+    const QString safe = bsfchat::client::spoilerSafeText(formattedBody);
+    return safe.isEmpty() ? body : safe;
+}
+
+QString shortPreview(const QString& text)
+{
+    QString preview = text;
+    if (preview.size() > 80) preview = preview.left(80) + QStringLiteral("…");
+    return preview;
 }
 
 // Whether a prose row's display markup says anything plain text would not.
@@ -93,7 +110,14 @@ QVariant MessageModel::data(const QModelIndex& index, int role) const
     case BodyRole: return msg.body;
     // Spoilers hidden: Qt's rich text would show a data-mx-spoiler span
     // openly. RevealedBodyRole is the form shown once the user clicks one.
-    case FormattedBodyRole: return bsfchat::client::hideSpoilers(msg.formattedBody);
+    case FormattedBodyRole:
+        if (!msg.hiddenSource.isSharedWith(msg.formattedBody)
+            || msg.hiddenSource.size() != msg.formattedBody.size()) {
+            msg.hiddenCache = bsfchat::client::hideSpoilers(msg.formattedBody);
+            msg.hiddenSource = msg.formattedBody;
+        }
+        return msg.hiddenCache;
+    case PreviewBodyRole: return previewTextOf(msg.body, msg.formattedBody);
     case RevealedBodyRole: return bsfchat::client::revealSpoilers(msg.formattedBody);
     case RawFormattedBodyRole: return msg.formattedBody;
     case TimestampRole: return msg.timestamp;
@@ -166,7 +190,8 @@ QHash<int, QByteArray> MessageModel::roleNames() const
         {PlainBodyRole, "plainBody"},
         {LocalIdRole, "localId"},
         {FailureReasonRole, "failureReason"},
-        {RevealedBodyRole, "revealedBody"}
+        {RevealedBodyRole, "revealedBody"},
+        {PreviewBodyRole, "previewBody"}
     };
 }
 
@@ -348,7 +373,7 @@ QVariantMap MessageModel::eventPreview(const QString& eventId) const
     const auto& m = m_messages[idx];
     out[QStringLiteral("sender")] = m.senderDisplayName.isEmpty()
         ? m.sender : m.senderDisplayName;
-    out[QStringLiteral("body")] = m.body.left(160);
+    out[QStringLiteral("body")] = previewTextOf(m.body, m.formattedBody).left(160);
     out[QStringLiteral("timestamp")] = m.timestamp;
     return out;
 }
@@ -445,7 +470,7 @@ QVariantList MessageModel::searchMessages(const QString& query, int limit) const
         row[QStringLiteral("eventId")] = m.eventId;
         row[QStringLiteral("sender")] = m.senderDisplayName.isEmpty()
             ? m.sender : m.senderDisplayName;
-        row[QStringLiteral("body")] = m.body;
+        row[QStringLiteral("body")] = previewTextOf(m.body, m.formattedBody);
         row[QStringLiteral("timestamp")] = m.timestamp;
         out.append(row);
     }
@@ -504,16 +529,27 @@ int MessageModel::indexOfEchoMatching(const bsfchat::RoomEvent& event) const
     // the right target... except that scanning oldest-first would match an
     // echo we have already confirmed. Confirmed echoes carry an eventId and
     // are skipped, so oldest-first among the UNCONFIRMED ones is correct.
+    //
+    // A Failed echo matches too, but only after every Sending one: a PUT that
+    // timed out (or whose reply was lost) may still have landed, and its
+    // /sync copy is then this very message — adopting it is what stops the
+    // text showing twice, once as "Not sent". Sending echoes go first so a
+    // genuinely failed "hi" followed by a successful "hi" pairs the server's
+    // copy with the one that was actually sent.
+    int failedMatch = -1;
     for (int i = 0; i < m_messages.size(); ++i) {
         const auto& m = m_messages[i];
         if (m.localId.isEmpty()) continue;        // not an echo
         if (!m.eventId.isEmpty()) continue;       // already reconciled
-        if (m.delivery == DeliveryFailed) continue; // a failed send is not this
         if (m.sender != sender) continue;
         if (m.body != body) continue;
+        if (m.delivery == DeliveryFailed) {
+            if (failedMatch < 0) failedMatch = i;
+            continue;
+        }
         return i;
     }
-    return -1;
+    return failedMatch;
 }
 
 void MessageModel::adoptEventId(int row, const QString& eventId, qint64 serverTsMs)
@@ -537,22 +573,67 @@ void MessageModel::adoptEventId(int row, const QString& eventId, qint64 serverTs
     // moment it inserts; an adopted echo has to get the same treatment, or
     // an edit-then-confirm ordering leaves the pre-edit text on screen.
     drainPendingEdit(m_messages[row]);
-    auto pIt = m_pendingReactions.find(eventId);
-    if (pIt != m_pendingReactions.end()) {
-        for (const auto& pr : pIt.value()) {
-            if (m_reactionIndex.contains(pr.reactionEventId)) continue;
-            auto& bucket = m_messages[row].reactionsByEmoji[pr.emoji];
-            bucket.append(qMakePair(pr.userId, pr.reactionEventId));
-            m_reactionIndex.insert(pr.reactionEventId,
-                                   ReactionRef{eventId, pr.emoji, pr.userId});
-        }
-        m_pendingReactions.erase(pIt);
-    }
+    drainPendingReactions(row);
+    m_messages[row].failureReason.clear();
 
     auto idx = index(row);
     emit dataChanged(idx, idx, {EventIdRole, DeliveryStateRole, BodyRole,
-                                FormattedBodyRole, EditedRole, ReactionsRole,
-                                PlainBodyRole});
+                                FormattedBodyRole, RevealedBodyRole, PreviewBodyRole,
+                                EditedRole, ReactionsRole, PlainBodyRole,
+                                FailureReasonRole});
+    // Anything already on screen replying to this id (it can be quoted the
+    // moment the server names it) picks up its quote.
+    if (!eventId.isEmpty()) refreshReplyQuotes({eventId});
+    if (!m_messages[row].localId.isEmpty())
+        emit localEchoReconciled(m_messages[row].localId);
+}
+
+bool MessageModel::drainPendingReactions(int row)
+{
+    if (row < 0 || row >= m_messages.size() || m_pendingReactions.isEmpty()) return false;
+    const QString eventId = m_messages[row].eventId;
+    auto pIt = m_pendingReactions.find(eventId);
+    if (pIt == m_pendingReactions.end()) return false;
+    bool applied = false;
+    for (const auto& pr : pIt.value()) {
+        if (m_reactionIndex.contains(pr.reactionEventId)) continue;
+        auto& bucket = m_messages[row].reactionsByEmoji[pr.emoji];
+        bucket.append(qMakePair(pr.userId, pr.reactionEventId));
+        m_reactionIndex.insert(pr.reactionEventId,
+                               ReactionRef{eventId, pr.emoji, pr.userId});
+        applied = true;
+    }
+    m_pendingReactions.erase(pIt);
+    return applied;
+}
+
+bool MessageModel::fillReplyQuote(MessageEntry& entry) const
+{
+    if (entry.replyToEventId.isEmpty()) return false;
+    QString sender;
+    QString preview;
+    const int target = rowForEventId(entry.replyToEventId);
+    if (target >= 0) {
+        const auto& t = m_messages[target];
+        sender = t.senderDisplayName;
+        preview = shortPreview(previewTextOf(t.body, t.formattedBody));
+    }
+    if (sender == entry.replyToSender && preview == entry.replyPreview) return false;
+    entry.replyToSender = sender;
+    entry.replyPreview = preview;
+    return true;
+}
+
+void MessageModel::refreshReplyQuotes(const QSet<QString>& targets)
+{
+    if (targets.isEmpty()) return;
+    for (int row = 0; row < m_messages.size(); ++row) {
+        auto& m = m_messages[row];
+        if (m.replyToEventId.isEmpty() || !targets.contains(m.replyToEventId)) continue;
+        if (!fillReplyQuote(m)) continue;
+        const auto idx = index(row);
+        emit dataChanged(idx, idx, {ReplyToSenderRole, ReplyPreviewRole});
+    }
 }
 
 void MessageModel::appendLocalEcho(const QString& localId, const QString& body,
@@ -590,15 +671,7 @@ void MessageModel::appendLocalEcho(const QString& localId, const QString& body,
         : bsfchat::client::sanitizeHtml(formattedBody);
     entry.replyToEventId = replyToEventId;
     entry.threadRootId = threadRootId;
-    if (!replyToEventId.isEmpty()) {
-        const int target = rowForEventId(replyToEventId);
-        if (target >= 0) {
-            entry.replyToSender = m_messages[target].senderDisplayName;
-            QString preview = m_messages[target].body;
-            if (preview.size() > 80) preview = preview.left(80) + "…";
-            entry.replyPreview = preview;
-        }
-    }
+    fillReplyQuote(entry);
 
     beginInsertRows(QModelIndex(), m_messages.size(), m_messages.size());
     m_messages.append(std::move(entry));
@@ -626,24 +699,77 @@ void MessageModel::failLocalEcho(const QString& localId, const QString& reason)
     if (!m_messages[row].eventId.isEmpty()) return; // it landed after all
     m_messages[row].delivery = DeliveryFailed;
     m_messages[row].failureReason = reason;
+    // (A late failure of a superseded attempt is harmless: the row is shown
+    // as failed and Retry re-sends under the same transaction id, which the
+    // server answers with the event it already has.)
     auto idx = index(row);
     emit dataChanged(idx, idx, {DeliveryStateRole, FailureReasonRole});
 }
 
-void MessageModel::discardLocalEcho(const QString& localId)
+void MessageModel::removeEchoRow(int row)
 {
-    const int row = indexOfLocalEcho(localId);
-    if (row < 0) return;
+    if (row < 0 || row >= m_messages.size()) return;
     const QString threadRoot = m_messages[row].threadRootId;
     if (m_messages[row].eventId.isEmpty() && m_unreconciledEchoes > 0) {
         --m_unreconciledEchoes;
     }
     beginRemoveRows(QModelIndex(), row, row);
     m_messages.remove(row);
-    rebuildIndices();
+    rebuildIndices(); // also recomputes m_threadReplyCounts
     endRemoveRows();
     emit countChanged();
-    Q_UNUSED(threadRoot) // rebuildIndices recomputes m_threadReplyCounts
+    if (!threadRoot.isEmpty()) {
+        const int rootRow = rowForEventId(threadRoot);
+        if (rootRow >= 0) {
+            auto rootIdx = index(rootRow);
+            emit dataChanged(rootIdx, rootIdx, {ThreadReplyCountRole});
+        }
+    }
+    // The row that moved up into this slot has a new predecessor: its sender
+    // header and date separator may have flipped (removeMessage does the same).
+    if (row < m_messages.size()) {
+        auto idx = index(row);
+        emit dataChanged(idx, idx, {ShowSenderRole, ShowDateSeparator});
+    }
+}
+
+void MessageModel::discardLocalEcho(const QString& localId)
+{
+    const int row = indexOfLocalEcho(localId);
+    if (row < 0) return;
+    // A confirmed message is not the user's to "discard" — it is on the server.
+    if (!m_messages[row].eventId.isEmpty()) return;
+    removeEchoRow(row);
+    emit localEchoDiscarded(localId);
+}
+
+bool MessageModel::requeueLocalEcho(const QString& localId)
+{
+    const int row = indexOfLocalEcho(localId);
+    if (row < 0 || !m_messages[row].eventId.isEmpty()) return false;
+    MessageEntry entry = m_messages[row];
+    removeEchoRow(row);
+    entry.delivery = DeliverySending;
+    entry.failureReason.clear();
+    entry.timestamp = QDateTime::currentMSecsSinceEpoch();
+    fillReplyQuote(entry);
+    const QString threadRoot = entry.threadRootId;
+    beginInsertRows(QModelIndex(), m_messages.size(), m_messages.size());
+    m_messages.append(std::move(entry));
+    ++m_unreconciledEchoes;
+    if (!threadRoot.isEmpty()) ++m_threadReplyCounts[threadRoot];
+    endInsertRows();
+    emit countChanged();
+    return true;
+}
+
+QString MessageModel::editableBody(const QString& eventId) const
+{
+    const int row = rowForEventId(eventId);
+    if (row < 0) return {};
+    const auto& m = m_messages[row];
+    const QString withSpoilers = bsfchat::client::spoilerEditText(m.formattedBody);
+    return withSpoilers.isEmpty() ? m.body : withSpoilers;
 }
 
 QString MessageModel::localEchoBody(const QString& localId) const
@@ -693,7 +819,9 @@ bool MessageModel::applyLocalEdit(const QString& localId, const QString& targetE
     m.edited = true;
     applyMentionMarkup(m);
     const auto idx = index(row);
-    emit dataChanged(idx, idx, {BodyRole, FormattedBodyRole, EditedRole, PlainBodyRole});
+    emit dataChanged(idx, idx, {BodyRole, FormattedBodyRole, RevealedBodyRole,
+                                PreviewBodyRole, EditedRole, PlainBodyRole});
+    refreshReplyQuotes({targetEventId});
     return true;
 }
 
@@ -708,8 +836,9 @@ QString MessageModel::failLocalEdit(const QString& localId, QString* failedBody)
         if (row >= 0) {
             restoreLocalEdit(m_messages[row]);
             const auto idx = index(row);
-            emit dataChanged(idx, idx, {BodyRole, FormattedBodyRole, EditedRole,
-                                        PlainBodyRole});
+            emit dataChanged(idx, idx, {BodyRole, FormattedBodyRole, RevealedBodyRole,
+                                        PreviewBodyRole, EditedRole, PlainBodyRole});
+            refreshReplyQuotes({target});
         } else {
             m_localEdits.remove(target);
         }
@@ -785,16 +914,6 @@ MessageModel::MessageEntry MessageModel::eventToEntry(const bsfchat::RoomEvent& 
         }
     }
 
-    if (!entry.replyToEventId.isEmpty()) {
-        // Resolve the target from the already-ingested timeline.
-        const int target = rowForEventId(entry.replyToEventId);
-        if (target >= 0) {
-            entry.replyToSender = m_messages[target].senderDisplayName;
-            QString preview = m_messages[target].body;
-            if (preview.size() > 80) preview = preview.left(80) + "…";
-            entry.replyPreview = preview;
-        }
-    }
 
     // Extract media fields for image/file messages
     if (entry.msgtype == "m.image" || entry.msgtype == "m.file" ||
@@ -922,6 +1041,9 @@ MessageModel::MessageEntry MessageModel::eventToEntry(const bsfchat::RoomEvent& 
         entry.formattedBody = renderBodyHtml(entry.body, entry.msgtype);
     }
     applyMentionMarkup(entry);
+    // From the rows already loaded. A target arriving later (an older page,
+    // or later in the same batch) fills it in through refreshReplyQuotes.
+    fillReplyQuote(entry);
 
     return entry;
 }
@@ -973,7 +1095,14 @@ bool MessageModel::isReplacementEvent(const bsfchat::RoomEvent& event)
 
 bool MessageModel::rendersAsRow(const bsfchat::RoomEvent& event)
 {
+    // A string msgtype is required: the server keeps a redacted message as a
+    // tombstone with content {}, and /messages returns it. When the
+    // redaction sat in a newer page than the tombstone, the row used to be
+    // created after removeMessage had already run — a blank row in place of
+    // every deleted message scrolled back to.
+    const auto& data = event.content.data;
     return event.type == std::string(bsfchat::event_type::kRoomMessage)
+        && data.is_object() && data.contains("msgtype") && data["msgtype"].is_string()
         && !isReplacementEvent(event);
 }
 
@@ -1104,8 +1233,14 @@ void MessageModel::drainPendingEdit(MessageEntry& entry)
 
 void MessageModel::applyMentionMarkup(MessageEntry& entry) const
 {
+    // No mention set is not "nothing to do": a sender-written
+    // bsfchat://user/ anchor still has to lose its sender-chosen label, or a
+    // message with no m.mentions could show a link to @mallory reading
+    // "@Admin". renderMentions canonicalises those whatever the set holds.
     if (entry.mentionedUserIds.isEmpty() && entry.roleMentions.isEmpty()
-        && !entry.mentionsRoom) return;
+        && !entry.mentionsRoom
+        && !entry.formattedBody.contains(QLatin1String("bsfchat://user/"),
+                                         Qt::CaseInsensitive)) return;
     // Media rows render a filename, not prose; there is nothing to highlight
     // and formattedBody is not shown for them.
     if (isMediaMsgtype(entry.msgtype)) return;
@@ -1152,14 +1287,20 @@ void MessageModel::appendEvent(const bsfchat::RoomEvent& event, const QString& o
         QString sender = QString::fromStdString(event.sender);
         // Dedupe globally — if we've indexed this reaction id already, skip.
         if (m_reactionIndex.contains(reactionEventId)) return;
+        // Already taken back: its redaction reached us first (a newer page).
+        if (m_redactedIds.contains(reactionEventId)) return;
         int row = applyReactionToTarget(targetId, key, sender, reactionEventId);
         if (row >= 0) {
             auto idx = index(row);
             emit dataChanged(idx, idx, {ReactionsRole});
         } else {
-            // Target not loaded yet — stash for drainage on append.
-            m_pendingReactions[targetId].append(
-                PendingReaction{key, sender, reactionEventId});
+            // Target not loaded yet — stash for drainage on append. A
+            // reaction is always newer than its target, so this is the normal
+            // case for reactions to anything scrolled back to.
+            auto& pending = m_pendingReactions[targetId];
+            for (const auto& pr : pending)
+                if (pr.reactionEventId == reactionEventId) return;
+            pending.append(PendingReaction{key, sender, reactionEventId});
         }
         return;
     }
@@ -1174,8 +1315,22 @@ void MessageModel::appendEvent(const bsfchat::RoomEvent& event, const QString& o
         const auto& data = event.content.data;
         QString target = jsonsafe::qstr(data, "redacts");
         if (target.isEmpty()) return;
+        // Remembered whatever it turns out to be: scrolling back delivers the
+        // redaction before the thing it redacted, and neither the message's
+        // tombstone nor the reaction may then come back.
+        m_redactedIds.insert(target);
         auto it = m_reactionIndex.find(target);
         if (it == m_reactionIndex.end()) {
+            // A reaction stashed for a target that is not loaded yet.
+            for (auto p = m_pendingReactions.begin(); p != m_pendingReactions.end(); ++p) {
+                auto& list = p.value();
+                for (int j = 0; j < list.size(); ++j) {
+                    if (list[j].reactionEventId != target) continue;
+                    list.removeAt(j);
+                    if (list.isEmpty()) m_pendingReactions.erase(p);
+                    return;
+                }
+            }
             // Not a reaction we know about — try it as a message. Unknown
             // ids (never loaded, or already removed optimistically by
             // redactEvent) fall through harmlessly.
@@ -1245,16 +1400,23 @@ void MessageModel::appendEvent(const bsfchat::RoomEvent& event, const QString& o
         restoreLocalEdit(m_messages[i]);
         if (applyEditToEntry(m_messages[i], edit) || hadLocal) {
             auto idx = index(i);
-            emit dataChanged(idx, idx, {BodyRole, FormattedBodyRole, EditedRole,
-                                         PlainBodyRole});
+            emit dataChanged(idx, idx, {BodyRole, FormattedBodyRole, RevealedBodyRole,
+                                         PreviewBodyRole, EditedRole, PlainBodyRole});
+            // Quotes of the edited message show its new text.
+            refreshReplyQuotes({targetId});
         }
         return;
     }
+
+    // A redacted message's tombstone (content stripped to {}), or anything
+    // else with no msgtype, is not a row — see rendersAsRow.
+    if (!rendersAsRow(event)) return;
 
     // Regular new message — dedupe + append. The index is authoritative for
     // the dedupe: sync replays the same event id often enough that this was
     // a full scan per inbound message.
     QString eventId = QString::fromStdString(event.event_id);
+    if (m_redactedIds.contains(eventId)) return;
     if (const auto known = m_indexByEventId.constFind(eventId);
         known != m_indexByEventId.constEnd()) {
         // Already on screen — but if it got here as a local echo that the PUT
@@ -1306,20 +1468,13 @@ void MessageModel::appendEvent(const bsfchat::RoomEvent& event, const QString& o
     }
 
     // Drain any reactions we received before this message landed.
-    auto pIt = m_pendingReactions.find(eventId);
-    if (pIt != m_pendingReactions.end()) {
-        int row = m_messages.size() - 1;
-        for (const auto& pr : pIt.value()) {
-            if (m_reactionIndex.contains(pr.reactionEventId)) continue;
-            auto& bucket = m_messages[row].reactionsByEmoji[pr.emoji];
-            bucket.append(qMakePair(pr.userId, pr.reactionEventId));
-            m_reactionIndex.insert(pr.reactionEventId,
-                                   ReactionRef{eventId, pr.emoji, pr.userId});
-        }
-        m_pendingReactions.erase(pIt);
+    const int row = m_messages.size() - 1;
+    if (drainPendingReactions(row)) {
         auto idx = index(row);
         emit dataChanged(idx, idx, {ReactionsRole});
     }
+    // Replies already on screen that quote this message (it arrived late).
+    refreshReplyQuotes({eventId});
 }
 
 void MessageModel::appendEvents(const QVector<bsfchat::RoomEvent>& events, const QString& ownUserId)
@@ -1349,6 +1504,14 @@ void MessageModel::prependEvents(const QVector<bsfchat::RoomEvent>& events, cons
         // /messages pages can repeat an id inside a single call, which the
         // old m_messages-only scan let through.
         if (m_indexByEventId.contains(eventId) || queued.contains(eventId)) continue;
+        if (m_redactedIds.contains(eventId)) continue;
+        // Our own echo, still unnamed (its PUT reply has not landed, or it
+        // failed after the server had it): this page holds the server's copy.
+        // Adopt it instead of rendering the message a second time.
+        if (const int echo = indexOfEchoMatching(event); echo >= 0) {
+            adoptEventId(echo, eventId, static_cast<qint64>(event.origin_server_ts));
+            continue;
+        }
         queued.insert(eventId);
         MessageEntry entry;
         if (!bsfchat::client::guardEvent(event, "prependEvents",
@@ -1382,6 +1545,19 @@ void MessageModel::prependEvents(const QVector<bsfchat::RoomEvent>& events, cons
         auto idx = index(formerFirst);
         emit dataChanged(idx, idx, {ShowSenderRole, ShowDateSeparator});
     }
+
+    // Reactions that came in a newer page (or over /sync) than the message
+    // they react to: they were stashed, and this is when their target turns
+    // up. Without this, scrolled-back messages showed no reaction chips and
+    // clicking one added a duplicate instead of removing yours.
+    for (int row = 0; row < formerFirst; ++row) {
+        if (!drainPendingReactions(row)) continue;
+        auto idx = index(row);
+        emit dataChanged(idx, idx, {ReactionsRole});
+    }
+    // Reply quotes: targets in this page — for replies already on screen and
+    // for replies in the page itself, whichever order the page came in.
+    refreshReplyQuotes(queued);
 }
 
 bool MessageModel::removeMessage(const QString& eventId)
@@ -1407,6 +1583,9 @@ bool MessageModel::removeMessage(const QString& eventId)
     rebuildIndices();
     endRemoveRows();
     emit countChanged();
+
+    // Quotes of the deleted message must not keep showing its text.
+    refreshReplyQuotes({eventId});
 
     // The root's reply badge shrank.
     if (!threadRoot.isEmpty()) {
@@ -1562,6 +1741,14 @@ void MessageModel::ingestCachedWindow(const QVector<bsfchat::RoomEvent>& chronol
     // moment the user is waiting to see the channel. The point of the cache is
     // that a switch is instant; a batched insert is what makes the local work
     // small enough for that to be true on a phone.
+    // The window goes in above any unsent echoes at the end (re-shown from
+    // the outbox on a room switch): those are the newest thing in the room.
+    // Worked out before the loop, which may confirm one of them.
+    int first = static_cast<int>(m_messages.size());
+    while (first > 0 && !m_messages[first - 1].localId.isEmpty()
+           && m_messages[first - 1].eventId.isEmpty())
+        --first;
+
     QVector<MessageEntry> rows;
     QSet<QString> queued;
     rows.reserve(chronological.size());
@@ -1569,6 +1756,13 @@ void MessageModel::ingestCachedWindow(const QVector<bsfchat::RoomEvent>& chronol
         if (!rendersAsRow(event)) continue;
         const QString eventId = QString::fromStdString(event.event_id);
         if (m_indexByEventId.contains(eventId) || queued.contains(eventId)) continue;
+        if (m_redactedIds.contains(eventId)) continue;
+        // An unsent message re-shown from the connection's outbox whose
+        // server copy is in this window after all: one row, not two.
+        if (const int echo = indexOfEchoMatching(event); echo >= 0) {
+            adoptEventId(echo, eventId, static_cast<qint64>(event.origin_server_ts));
+            continue;
+        }
         queued.insert(eventId);
         MessageEntry entry;
         if (!bsfchat::client::guardEvent(event, "ingestCachedWindow",
@@ -1578,15 +1772,20 @@ void MessageModel::ingestCachedWindow(const QVector<bsfchat::RoomEvent>& chronol
     }
 
     if (!rows.isEmpty()) {
-        const int first = static_cast<int>(m_messages.size());
+        const int count = static_cast<int>(rows.size());
         QSet<QString> threadRoots;
         for (const auto& row : rows)
             if (!row.threadRootId.isEmpty()) threadRoots.insert(row.threadRootId);
-        beginInsertRows(QModelIndex(), first, first + static_cast<int>(rows.size()) - 1);
-        for (auto& row : rows) m_messages.append(std::move(row));
+        beginInsertRows(QModelIndex(), first, first + count - 1);
+        m_messages.insert(first, count, MessageEntry{});
+        for (int i = 0; i < count; ++i) m_messages[first + i] = std::move(rows[i]);
         rebuildIndices();
         endInsertRows();
         emit countChanged();
+        if (first + count < m_messages.size()) {
+            auto idx = index(first + count);
+            emit dataChanged(idx, idx, {ShowSenderRole, ShowDateSeparator});
+        }
 
         // What appendEvent does per row, once for the batch. A thread root
         // that was already on screen gets its reply badge refreshed, and a
@@ -1600,23 +1799,12 @@ void MessageModel::ingestCachedWindow(const QVector<bsfchat::RoomEvent>& chronol
                 emit dataChanged(rootIdx, rootIdx, {ThreadReplyCountRole});
             }
         }
-        if (!m_pendingReactions.isEmpty()) {
-            for (int row = first; row < m_messages.size(); ++row) {
-                const QString eventId = m_messages[row].eventId;
-                auto pIt = m_pendingReactions.find(eventId);
-                if (pIt == m_pendingReactions.end()) continue;
-                for (const auto& pr : pIt.value()) {
-                    if (m_reactionIndex.contains(pr.reactionEventId)) continue;
-                    auto& bucket = m_messages[row].reactionsByEmoji[pr.emoji];
-                    bucket.append(qMakePair(pr.userId, pr.reactionEventId));
-                    m_reactionIndex.insert(pr.reactionEventId,
-                                           ReactionRef{eventId, pr.emoji, pr.userId});
-                }
-                m_pendingReactions.erase(pIt);
-                auto idx = index(row);
-                emit dataChanged(idx, idx, {ReactionsRole});
-            }
+        for (int row = first; row < first + count; ++row) {
+            if (!drainPendingReactions(row)) continue;
+            auto idx = index(row);
+            emit dataChanged(idx, idx, {ReactionsRole});
         }
+        refreshReplyQuotes(queued);
     }
 
     // The window's relations, for ingestHistoryEvents' reason: a reaction, a
@@ -1709,6 +1897,7 @@ void MessageModel::clear()
     m_pendingEdits.clear();
     m_localEdits.clear();
     m_reactionIndex.clear();
+    m_redactedIds.clear();
     // The rows are gone, so no echo is awaiting reconciliation any more.
     // Left set, it would make indexOfEchoMatching walk the new room's
     // timeline on every inbound event for nothing.
@@ -1796,6 +1985,16 @@ void MessageModel::refreshDisplayNames()
         }
     }
     if (ranges.isEmpty()) return;
+
+    // A renamed sender is also named in the quotes of replies to them.
+    for (int i = 0; i < m_messages.size(); ++i) {
+        auto& m = m_messages[i];
+        if (m.replyToEventId.isEmpty()) continue;
+        const int target = rowForEventId(m.replyToEventId);
+        if (target < 0 || m.replyToSender == m_messages[target].senderDisplayName) continue;
+        m.replyToSender = m_messages[target].senderDisplayName;
+        emit dataChanged(index(i), index(i), {ReplyToSenderRole});
+    }
 
     // One rename usually touches a handful of runs (a person's messages are
     // clustered). A pathological case — an initial member-state batch that

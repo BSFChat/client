@@ -22,6 +22,7 @@
 #include "model/SelfRoleModel.h"
 #include "util/EventGuard.h"
 #include "util/JsonSafe.h"
+#include "util/MarkdownParser.h"
 #include "util/MediaUrl.h"
 #include "util/MemberCache.h"
 #include "util/MentionBadge.h"
@@ -192,6 +193,9 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     connect(m_client, &MatrixClient::messageSendAccepted, this,
         [this](const QString& localId, const QString& eventId) {
             m_messageModel->confirmLocalEcho(localId, eventId);
+            // Accepted, wherever the user is now: it comes back with the
+            // room's history, so the outbox has nothing left to keep.
+            dropFromOutbox(localId, false);
             // A forward has no echo (it lands in another room): confirm it.
             const auto fwd = m_pendingForwards.constFind(localId);
             if (fwd != m_pendingForwards.cend()) {
@@ -208,6 +212,19 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
             // leaving the person to guess from a toast that has already gone.
             m_messageModel->failLocalEcho(localId, error);
             m_pendingForwards.remove(localId);
+            // Kept for Retry when it is an echo (even of a room no longer
+            // open: it is re-shown, failed, when the user goes back); the
+            // client's copy of anything else — an edit, a forward — is not
+            // retried from here, so it is let go.
+            bool echo = false;
+            for (auto& e : m_outbox) {
+                if (e.localId != localId) continue;
+                e.failed = true;
+                e.failureReason = error;
+                echo = true;
+                break;
+            }
+            if (!echo) m_client->forgetMessage(localId);
             // An edit's echo is the target row itself: put it back, and hand
             // the text to the composer so it is not lost.
             QString failedBody;
@@ -233,6 +250,12 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     // (loadDirectRoomsForAccount), not here: the server address alone does
     // not say whose conversations they are (audit 3, #11).
     m_messageModel->setDisplayNameCache(&m_userDisplayNames);
+    // An echo that found its server copy (a PUT that timed out but landed),
+    // or that the user dismissed, leaves the outbox.
+    connect(m_messageModel, &MessageModel::localEchoReconciled, this,
+            [this](const QString& localId) { dropFromOutbox(localId, true); });
+    connect(m_messageModel, &MessageModel::localEchoDiscarded, this,
+            [this](const QString& localId) { dropFromOutbox(localId, true); });
     m_memberListModel->setDisplayNameCache(&m_userDisplayNames);
     m_messageModel->setAccessTokenSource(&m_accessToken);
     m_messageModel->setBotUserCache(&m_botUserIds);
@@ -1810,6 +1833,10 @@ void ServerConnection::disconnectFromServer()
     m_timelines.clear();
     m_persistedTimelineGen.clear();
     m_membersFetchedAt.clear();
+    // Unsent messages belong to the account that wrote them, for the same
+    // reason: never re-shown (or retried) under another one.
+    for (const auto& e : std::as_const(m_outbox)) m_client->forgetMessage(e.localId);
+    m_outbox.clear();
     // Queued read markers belong to the session being torn down; sending
     // them after it would go out with whatever token comes next, or none.
     // Forget that they were "sent" too, so the next advance after a
@@ -2127,11 +2154,16 @@ void ServerConnection::setActiveRoom(const QString& roomId)
         // freshness rule in store/RoomTimelineCache.h, and note that
         // ingestHistoryEvents PREPENDS the fill's first page under whatever
         // is loaded, which is only correct if nothing newer is missing.
+        // Unsent messages of this room first: the timeline below slots in
+        // above them, and a cached or fetched copy of one that did land
+        // adopts its row rather than duplicating it.
+        restoreOutbox(roomId);
         int cachedRows = 0;
         if (m_timelines.isFresh()) {
             if (const auto* window = m_timelines.window(roomId)) {
+                const int before = m_messageModel->rowCount();
                 m_messageModel->ingestCachedWindow(*window, m_userId);
-                cachedRows = m_messageModel->rowCount();
+                cachedRows = m_messageModel->rowCount() - before;
             }
         }
         if (cachedRows > 0) {
@@ -2320,6 +2352,7 @@ void ServerConnection::sendMessage(const QString& body)
     // one /sync round trip later. See MessageModel::DeliveryState.
     const QString localId = m_client->sendMessage(m_activeRoomId, body);
     m_messageModel->appendLocalEcho(localId, body, QString(), m_userId);
+    addToOutbox(localId, body, {}, QStringLiteral("m.text"), {}, {});
 }
 
 void ServerConnection::sendEmote(const QString& body)
@@ -2332,6 +2365,7 @@ void ServerConnection::sendEmote(const QString& body)
     const QString localId = m_client->sendEmote(m_activeRoomId, body);
     m_messageModel->appendLocalEcho(localId, body, QString(), m_userId, {}, {},
                                     QStringLiteral("m.emote"));
+    addToOutbox(localId, body, {}, QStringLiteral("m.emote"), {}, {});
 }
 
 void ServerConnection::sendThreadReply(const QString& rootEventId, const QString& body,
@@ -2346,6 +2380,7 @@ void ServerConnection::sendThreadReply(const QString& rootEventId, const QString
     const QString localId = m_client->sendThreadReply(m_activeRoomId, body, rootEventId,
                                                       formattedBody, mentionedUserIds);
     m_messageModel->appendLocalEcho(localId, body, formattedBody, m_userId, {}, rootEventId);
+    addToOutbox(localId, body, formattedBody, QStringLiteral("m.text"), {}, rootEventId);
 }
 
 void ServerConnection::sendRichMessage(const QString& body,
@@ -2359,6 +2394,7 @@ void ServerConnection::sendRichMessage(const QString& body,
     const QString localId =
         m_client->sendRichMessage(m_activeRoomId, body, formattedBody, mentionedUserIds);
     m_messageModel->appendLocalEcho(localId, body, formattedBody, m_userId);
+    addToOutbox(localId, body, formattedBody, QStringLiteral("m.text"), {}, {});
 }
 
 void ServerConnection::editMessage(const QString& eventId, const QString& newBody,
@@ -2480,11 +2516,68 @@ void ServerConnection::replyToMessage(const QString& targetEventId, const QStrin
     const QString localId = m_client->replyToMessage(m_activeRoomId, body, targetEventId,
                                                      formattedBody, mentionedUserIds);
     m_messageModel->appendLocalEcho(localId, body, formattedBody, m_userId, targetEventId);
+    addToOutbox(localId, body, formattedBody, QStringLiteral("m.text"), targetEventId, {});
+}
+
+void ServerConnection::addToOutbox(const QString& localId, const QString& body,
+                                   const QString& formattedBody, const QString& msgtype,
+                                   const QString& replyToEventId,
+                                   const QString& threadRootId)
+{
+    if (localId.isEmpty()) return;
+    OutboxEntry e;
+    e.localId = localId;
+    e.roomId = m_activeRoomId;
+    e.body = body;
+    e.formattedBody = formattedBody;
+    e.msgtype = msgtype;
+    e.replyToEventId = replyToEventId;
+    e.threadRootId = threadRootId;
+    m_outbox.append(std::move(e));
+}
+
+void ServerConnection::dropFromOutbox(const QString& localId, bool forgetContent)
+{
+    for (int i = 0; i < m_outbox.size(); ++i) {
+        if (m_outbox[i].localId != localId) continue;
+        m_outbox.removeAt(i);
+        break;
+    }
+    if (forgetContent) m_client->forgetMessage(localId);
+}
+
+void ServerConnection::restoreOutbox(const QString& roomId)
+{
+    for (const auto& e : std::as_const(m_outbox)) {
+        if (e.roomId != roomId) continue;
+        m_messageModel->appendLocalEcho(e.localId, e.body, e.formattedBody, m_userId,
+                                        e.replyToEventId, e.threadRootId, e.msgtype);
+        if (e.failed) m_messageModel->failLocalEcho(e.localId, e.failureReason);
+    }
+}
+
+QString ServerConnection::composerHtml(const QString& text) const
+{
+    const QString html = MarkdownParser::toHtml(text);
+    return html == MarkdownParser::plainToHtml(text) ? QString() : html;
 }
 
 void ServerConnection::retryLocalEcho(const QString& localId)
 {
     if (!m_messageModel || m_activeRoomId.isEmpty()) return;
+    // The content as first sent, under the same transaction id. The row moves
+    // to the end as Sending and the outbox entry is live again.
+    if (m_messageModel->requeueLocalEcho(localId)) {
+        for (auto& e : m_outbox) {
+            if (e.localId != localId) continue;
+            e.failed = false;
+            e.failureReason.clear();
+            break;
+        }
+        if (m_client->resendMessage(localId)) return;
+        // The client no longer holds it (it cannot normally happen): fall back
+        // to rebuilding the send from the row, below.
+    }
     const QVariantMap p = m_messageModel->localEchoPayload(localId);
     if (p.isEmpty()) return;
     const QString body = p.value(QStringLiteral("body")).toString();
@@ -2494,6 +2587,7 @@ void ServerConnection::retryLocalEcho(const QString& localId)
     // The row's formatted body is display markup, not what was sent; re-send
     // the plain body and let the receivers render it, as for a plain send.
     m_messageModel->discardLocalEcho(localId);
+    dropFromOutbox(localId, true);
     if (msgtype == QLatin1String("m.emote")) sendEmote(body);
     else if (!root.isEmpty()) sendThreadReply(root, body);
     else if (!replyTo.isEmpty()) replyToMessage(replyTo, body);

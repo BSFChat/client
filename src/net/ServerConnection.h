@@ -573,9 +573,14 @@ public:
     // the message model + RoomListModel.
     // Confirms with a "Forwarded to …" success toast once the server has it.
     Q_INVOKABLE void forwardMessage(const QString& sourceEventId, const QString& destRoomId);
-    // Re-send a failed local echo the way it was sent (reply, thread, /me),
-    // replacing the failed row with a fresh echo. No-op for an unknown id.
+    // Re-send a failed local echo exactly as it was sent (content, mentions,
+    // formatting, relations) under its original transaction id, moving the
+    // row to the end as Sending. No-op for an unknown id.
     Q_INVOKABLE void retryLocalEcho(const QString& localId);
+    // The formatted_body the composers send for `text`: the same markdown
+    // renderer received messages go through (MarkdownParser::toHtml), so what
+    // you send is what everyone sees. "" when the text needs no formatting.
+    Q_INVOKABLE QString composerHtml(const QString& text) const;
     // Whether an edit may be sent for `eventId` — own, delivered prose
     // (m.text/m.notice/m.emote). Media is never editable: an m.replace has
     // no url/info, and the server would fold it in over the attachment.
@@ -1743,6 +1748,29 @@ public:
     // Forwards awaiting the server, by transaction id → "#destination", for
     // the success toast.
     QHash<QString, QString> m_pendingForwards;
+    // Messages sent from this connection that the server has not accepted:
+    // in flight or failed. The model's rows are per open room and are thrown
+    // away on a switch, so this is what keeps an unsent message — and its
+    // Retry — when you leave the channel and come back (re-shown by
+    // restoreOutbox). Ordered by send time.
+    struct OutboxEntry {
+        QString localId;
+        QString roomId;
+        QString body;
+        QString formattedBody;
+        QString msgtype;
+        QString replyToEventId;
+        QString threadRootId;
+        bool failed = false;
+        QString failureReason;
+    };
+    QVector<OutboxEntry> m_outbox;
+    void addToOutbox(const QString& localId, const QString& body,
+                     const QString& formattedBody, const QString& msgtype,
+                     const QString& replyToEventId, const QString& threadRootId);
+    // Drop the entry; with `forgetContent` the client's kept PUT content too.
+    void dropFromOutbox(const QString& localId, bool forgetContent);
+    void restoreOutbox(const QString& roomId);
     qint64 m_maxUploadBytes = bsfchat::client::share::kDefaultMaxUploadBytes;
     // Per-room typing state. Populated for every joined room's
     // ephemeral typing event, not just the active one, so the sidebar

@@ -4377,6 +4377,307 @@ private slots:
         QVERIFY(plain.endsWith("\n> hello"));
     }
 
+    // ── Markdown rules stay out of code and links (review 2026-12, #7/#8) ──
+
+    void testMarkdownLeavesCodeAlone()
+    {
+        const QString block = MarkdownParser::toHtml("```\n#include <x>\nint *a, *b;\n```");
+        QVERIFY2(!block.contains("bsfchat://channel"), qPrintable(block));
+        QVERIFY2(!block.contains("<i>"), qPrintable(block));
+        QVERIFY(block.contains("#include &lt;x&gt;"));
+        const QString span = MarkdownParser::toHtml("see `[x](http://y)` and `#general`");
+        QVERIFY2(!span.contains("<a "), qPrintable(span));
+        QVERIFY(span.contains("[x](http://y)"));
+    }
+
+    void testMarkdownLinkHrefIsNotReprocessed()
+    {
+        const QString a = MarkdownParser::toHtml("[docs](https://x.com/?#top)");
+        QVERIFY2(a.contains("href=\"https://x.com/?#top\""), qPrintable(a));
+        QCOMPARE(a.count("<a "), 1);
+        const QString b = MarkdownParser::toHtml("[w](https://e.org/wiki/a*b*c_(d))");
+        QVERIFY2(a.count("<i>") == 0 && !b.contains("<i>"), qPrintable(b));
+        QVERIFY2(b.contains("href=\"https://e.org/wiki/a*b*c_(d)\""), qPrintable(b));
+    }
+
+    void testMarkdownAsterisksNeedFlanking()
+    {
+        for (const char* literal : {"use *.cpp and *.h", "2*3*4", "int *a, *b;"}) {
+            const QString out = MarkdownParser::toHtml(QString::fromUtf8(literal));
+            QVERIFY2(!out.contains("<i>"), qPrintable(out));
+            QCOMPARE(out.count('*'), QString::fromUtf8(literal).count('*'));
+        }
+        QVERIFY(MarkdownParser::toHtml("an *italic* word").contains("<i>italic</i>"));
+        QVERIFY(MarkdownParser::toHtml("~~gone~~").contains("<s>gone</s>"));
+        QVERIFY(MarkdownParser::toHtml("__under__").contains("<u>under</u>"));
+    }
+
+    void testMarkdownChannelWordBoundary()
+    {
+        const QString nums = MarkdownParser::toHtml("issue #12 colour #fff and #5865f2");
+        QVERIFY2(!nums.contains("bsfchat://channel"), qPrintable(nums));
+        const QString fr = MarkdownParser::toHtml(QString::fromUtf8("see #général now"));
+        QVERIFY2(fr.contains(QString::fromUtf8("bsfchat://channel/général\"")), qPrintable(fr));
+        QVERIFY(MarkdownParser::toHtml("join #dev-chat").contains("bsfchat://channel/dev-chat\""));
+    }
+
+    void testBareUrlsAreLinked()
+    {
+        const QString out = MarkdownParser::toHtml("look: https://example.com/a_(b). ok");
+        QVERIFY2(out.contains("<a href=\"https://example.com/a_(b)\""), qPrintable(out));
+        QVERIFY(out.contains("</a>. ok"));
+        const QString angle = MarkdownParser::toHtml("<https://example.com/x>");
+        QVERIFY2(angle.contains("href=\"https://example.com/x\""), qPrintable(angle));
+        // A notice keeps its asterisks but its link works.
+        const QString notice = MarkdownParser::plainToLinkedHtml("*bot* says https://x.org");
+        QVERIFY(notice.contains("*bot*"));
+        QVERIFY(notice.contains("<a href=\"https://x.org\""));
+        // And a plain message with a URL takes the rich path.
+        MessageModel model;
+        model.appendEvent(makeMessageEvent("$u", "@a:s", "see https://x.org"), "@me:s");
+        QVERIFY(!model.data(model.index(0), MessageModel::PlainBodyRole).toBool());
+        QVERIFY(model.data(model.index(0), MessageModel::FormattedBodyRole).toString()
+                    .contains("href=\"https://x.org\""));
+    }
+
+    void testSpoilerSyntaxRendersASpoiler()
+    {
+        const QString out = MarkdownParser::toHtml("a ||secret|| b");
+        QVERIFY2(out.contains("<span data-mx-spoiler>secret</span>"), qPrintable(out));
+        QVERIFY(!MarkdownParser::toHtml("a || b || c").contains("data-mx-spoiler"));
+    }
+
+    // ── Scroll-back: reactions, tombstones, reply quotes (#1-#3) ────────
+
+    void testReactionToScrolledBackMessageIsApplied()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        model.appendEvent(makeMessageEvent("$new", "@a:s", "new", 5000), me);
+        // The reaction (newer) arrives before its target (older page).
+        model.appendEvent(makeReactionEvent("$r1", me.toStdString(), "$old", "👍"), me);
+        model.ingestHistoryEvents({makeMessageEvent("$old", "@a:s", "old", 1000)}, me);
+        QCOMPARE(model.rowCount(), 2);
+        QCOMPARE(model.data(model.index(0), MessageModel::EventIdRole).toString(), QString("$old"));
+        const auto reactions = model.data(model.index(0), MessageModel::ReactionsRole).toList();
+        QCOMPARE(reactions.size(), 1);
+        QCOMPARE(model.ownReactionEventId("$old", "👍", me), QString("$r1"));
+    }
+
+    void testRedactedStashedReactionStaysGone()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        model.appendEvent(makeMessageEvent("$new", "@a:s", "new", 5000), me);
+        model.appendEvent(makeReactionEvent("$r1", "@b:s", "$old", "👍"), me);
+        model.appendEvent(makeRedactionEvent("$x", "@b:s", "$r1"), me);
+        // Scroll-back replays the reaction itself too.
+        model.ingestHistoryEvents({makeMessageEvent("$old", "@a:s", "old", 1000),
+                                   makeReactionEvent("$r1", "@b:s", "$old", "👍")}, me);
+        QVERIFY(model.data(model.index(0), MessageModel::ReactionsRole).toList().isEmpty());
+    }
+
+    void testDeletedMessageDoesNotComeBackOnScrollBack()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        model.appendEvent(makeMessageEvent("$new", "@a:s", "new", 5000), me);
+        // The redaction is in a newer page than its target.
+        model.appendEvent(makeRedactionEvent("$x", "@a:s", "$old"), me);
+        auto tomb = makeMessageEvent("$old", "@a:s", "", 1000);
+        tomb.content.data = nlohmann::json::object();
+        auto stale = makeMessageEvent("$old2", "@a:s", "still here", 1100);
+        model.appendEvent(makeRedactionEvent("$y", "@a:s", "$old2"), me);
+        model.ingestHistoryEvents({tomb, stale}, me);
+        QCOMPARE(model.rowCount(), 1);
+        // A tombstone is not a row on any path.
+        QVERIFY(!MessageModel::rendersAsRow(tomb));
+        MessageModel live;
+        live.appendEvent(tomb, me);
+        QCOMPARE(live.rowCount(), 0);
+    }
+
+    void testReplyQuoteFillsWhenTargetArrivesLater()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        auto reply = makeMessageEvent("$b", "@bob:s", "answer", 5000);
+        reply.content.data["m.relates_to"] = {{"m.in_reply_to", {{"event_id", "$a"}}}};
+        model.appendEvent(reply, me);
+        QCOMPARE(model.data(model.index(0), MessageModel::ReplyPreviewRole).toString(), QString());
+        QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+        model.ingestHistoryEvents({makeMessageEvent("$a", "@alice:s", "question", 1000)}, me);
+        QCOMPARE(model.data(model.index(1), MessageModel::ReplyPreviewRole).toString(),
+                 QString("question"));
+        QCOMPARE(model.data(model.index(1), MessageModel::ReplyToSenderRole).toString(),
+                 QString("alice"));
+        QVERIFY(changed.count() > 0);
+
+        // An edit of the target refreshes the quote; deleting it clears it.
+        model.appendEvent(makeEditEvent("$e", "@alice:s", "$a", "better question"), me);
+        QCOMPARE(model.data(model.index(1), MessageModel::ReplyPreviewRole).toString(),
+                 QString("better question"));
+        model.appendEvent(makeRedactionEvent("$x", "@alice:s", "$a"), me);
+        QCOMPARE(model.data(model.index(0), MessageModel::ReplyPreviewRole).toString(), QString());
+    }
+
+    void testReplyQuoteResolvesWithinOnePage()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        model.appendEvent(makeMessageEvent("$z", "@a:s", "latest", 9000), me);
+        auto reply = makeMessageEvent("$b", "@bob:s", "answer", 5000);
+        reply.content.data["m.relates_to"] = {{"m.in_reply_to", {{"event_id", "$a"}}}};
+        model.ingestHistoryEvents({makeMessageEvent("$a", "@alice:s", "question", 1000), reply}, me);
+        QCOMPARE(model.data(model.index(1), MessageModel::ReplyPreviewRole).toString(),
+                 QString("question"));
+        // Same through a cached window.
+        MessageModel cached;
+        cached.ingestCachedWindow({reply, makeMessageEvent("$a", "@alice:s", "question", 1000)}, me);
+        const int row = cached.indexForEventId("$b");
+        QCOMPARE(cached.data(cached.index(row), MessageModel::ReplyPreviewRole).toString(),
+                 QString("question"));
+    }
+
+    // ── Spoilers never reach a plain-text preview (#14) ─────────────────
+
+    void testSpoilerPreviewsHideTheText()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        auto sp = makeMessageEvent("$s", "@a:s", "[spoiler] the butler", 1000);
+        sp.content.data["format"] = "org.matrix.custom.html";
+        sp.content.data["formatted_body"] = "<span data-mx-spoiler>the butler</span>";
+        model.appendEvent(sp, me);
+        auto reply = makeMessageEvent("$r", "@b:s", "no way", 2000);
+        reply.content.data["m.relates_to"] = {{"m.in_reply_to", {{"event_id", "$s"}}}};
+        model.appendEvent(reply, me);
+        const QString quote = model.data(model.index(1), MessageModel::ReplyPreviewRole).toString();
+        QVERIFY2(!quote.contains("butler") && quote.contains("[spoiler]"), qPrintable(quote));
+        QVERIFY(!model.eventPreview("$s").value("body").toString().contains("butler"));
+        QVERIFY(!model.data(model.index(0), MessageModel::PreviewBodyRole).toString()
+                     .contains("butler"));
+        QCOMPARE(model.data(model.index(1), MessageModel::PreviewBodyRole).toString(),
+                 QString("no way"));
+        QVERIFY(!model.searchMessages("butler").isEmpty()); // found by body…
+        QVERIFY(!model.searchMessages("butler").first().toMap().value("body")
+                     .toString().contains("butler")); // …but not shown
+        // Editing it keeps it a spoiler.
+        QCOMPARE(model.editableBody("$s"), QString("||the butler||"));
+        QCOMPARE(model.editableBody("$r"), QString("no way"));
+    }
+
+    // ── Sender-written user anchors are canonicalised (#12) ─────────────
+
+    void testUserAnchorRelabelledWithoutMentions()
+    {
+        MessageModel model;
+        auto ev = makeMessageEvent("$m", "@mallory:s", "hi", 1000);
+        ev.content.data["format"] = "org.matrix.custom.html";
+        ev.content.data["formatted_body"] =
+            "<a href=\"bsfchat://user/%40mallory%3As\">@Ad\nmin</a> says hi";
+        model.appendEvent(ev, "@me:s");
+        const QString html = model.data(model.index(0), MessageModel::FormattedBodyRole).toString();
+        QVERIFY2(!html.contains("Ad"), qPrintable(html));
+        QVERIFY2(html.contains("@mallory:s"), qPrintable(html));
+    }
+
+    // ── Repaint what moved (#13) ────────────────────────────────────────
+
+    void testDiscardRepaintsTheRowThatMovesUp()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        model.appendEvent(makeMessageEvent("$a", "@a:s", "one", 1000), me);
+        model.appendLocalEcho("l1", "mine", QString(), me);
+        model.appendEvent(makeMessageEvent("$b", "@a:s", "two", 2000), me);
+        model.failLocalEcho("l1", "nope");
+        QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+        QSignalSpy discarded(&model, &MessageModel::localEchoDiscarded);
+        model.discardLocalEcho("l1");
+        QCOMPARE(discarded.count(), 1);
+        bool repainted = false;
+        for (const auto& args : changed) {
+            const auto roles = args.at(2).value<QList<int>>();
+            if (args.at(0).toModelIndex().row() == 1 && roles.contains(MessageModel::ShowSenderRole))
+                repainted = true;
+        }
+        QVERIFY(repainted);
+    }
+
+    void testEditRepaintsRevealedBody()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        model.appendEvent(makeMessageEvent("$a", "@a:s", "one", 1000), me);
+        QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+        model.appendEvent(makeEditEvent("$e", "@a:s", "$a", "two"), me);
+        bool revealed = false;
+        for (const auto& args : changed)
+            revealed |= args.at(2).value<QList<int>>().contains(MessageModel::RevealedBodyRole);
+        QVERIFY(revealed);
+    }
+
+    // ── Unsent messages: adoption and retry (#5/#6) ─────────────────────
+
+    void testFailedEchoIsAdoptedBySyncCopy()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        model.appendLocalEcho("l1", "hello", QString(), me);
+        model.failLocalEcho("l1", "timeout");
+        QSignalSpy reconciled(&model, &MessageModel::localEchoReconciled);
+        model.appendEvent(makeMessageEvent("$h", me.toStdString(), "hello", 1000), me);
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.data(model.index(0), MessageModel::DeliveryStateRole).toInt(),
+                 int(MessageModel::DeliveryConfirmed));
+        QCOMPARE(reconciled.count(), 1);
+        QCOMPARE(reconciled.first().first().toString(), QString("l1"));
+    }
+
+    void testSendingEchoWinsOverFailedOne()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        model.appendLocalEcho("l1", "hi", QString(), me);
+        model.failLocalEcho("l1", "refused");
+        model.appendLocalEcho("l2", "hi", QString(), me);
+        model.appendEvent(makeMessageEvent("$h", me.toStdString(), "hi", 1000), me);
+        QCOMPARE(model.data(model.index(0), MessageModel::DeliveryStateRole).toInt(),
+                 int(MessageModel::DeliveryFailed));
+        QCOMPARE(model.data(model.index(1), MessageModel::EventIdRole).toString(), QString("$h"));
+    }
+
+    void testRequeueMovesEchoToTheEndAsSending()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        model.appendLocalEcho("l1", "retry me", QString(), me);
+        model.failLocalEcho("l1", "x");
+        model.appendEvent(makeMessageEvent("$b", "@a:s", "after", 2000), me);
+        QVERIFY(model.requeueLocalEcho("l1"));
+        QCOMPARE(model.rowCount(), 2);
+        QCOMPARE(model.data(model.index(1), MessageModel::LocalIdRole).toString(), QString("l1"));
+        QCOMPARE(model.data(model.index(1), MessageModel::DeliveryStateRole).toInt(),
+                 int(MessageModel::DeliverySending));
+        QVERIFY(model.data(model.index(1), MessageModel::FailureReasonRole).toString().isEmpty());
+    }
+
+    void testCachedWindowGoesAboveUnsentEchoes()
+    {
+        MessageModel model;
+        const QString me = "@me:s";
+        model.appendLocalEcho("l1", "unsent", QString(), me);
+        model.failLocalEcho("l1", "x");
+        model.appendLocalEcho("l2", "landed", QString(), me);
+        model.ingestCachedWindow({makeMessageEvent("$a", "@a:s", "older", 1000),
+                                  makeMessageEvent("$l", me.toStdString(), "landed", 1500)}, me);
+        QCOMPARE(model.rowCount(), 3);
+        QCOMPARE(model.data(model.index(0), MessageModel::EventIdRole).toString(), QString("$a"));
+        QCOMPARE(model.data(model.index(1), MessageModel::LocalIdRole).toString(), QString("l1"));
+        QCOMPARE(model.data(model.index(2), MessageModel::EventIdRole).toString(), QString("$l"));
+    }
+
     // ── Local echo for every send kind ───────────────────────────────
 
     void testEchoRendersOwnMarkdownImmediately()
@@ -5052,6 +5353,45 @@ private slots:
         ch = channels[0].toMap();
         QCOMPARE(ch.value(QStringLiteral("voiceMemberCount")).toInt(), 0);
         QVERIFY(ch.value(QStringLiteral("voiceMembers")).toList().isEmpty());
+    }
+
+    // Equal sortOrders: the sidebar order must be a total order (name, then
+    // id), or std::sort's unstable path past 16 items reshuffles the list on
+    // every rebuild.
+    void testEqualSortOrdersSortByNameThenId()
+    {
+        RoomListModel model;
+        const QString cat = QStringLiteral("!cat:t");
+        model.ensureRoom(cat);
+        model.updateRoomType(cat, QStringLiteral("category"));
+        model.updateRoomName(cat, QStringLiteral("Cat"));
+        QStringList expected;
+        // Inserted in reverse so model order is not the answer.
+        for (int i = 29; i >= 0; --i) {
+            const QString id = QStringLiteral("!r%1:t").arg(i);
+            const QString name = QStringLiteral("chan-%1").arg(i, 2, 10, QLatin1Char('0'));
+            model.ensureRoom(id);
+            model.updateRoomName(id, name);
+            model.updateParentId(id, cat);
+            model.updateSortOrder(id, 0);
+        }
+        // Same name, different ids: the id decides.
+        model.ensureRoom(QStringLiteral("!zz:t"));
+        model.updateRoomName(QStringLiteral("!zz:t"), QStringLiteral("chan-00"));
+        model.updateParentId(QStringLiteral("!zz:t"), cat);
+        for (int i = 0; i < 30; ++i) {
+            const QString name = QStringLiteral("chan-%1").arg(i, 2, 10, QLatin1Char('0'));
+            expected << name;
+            if (i == 0) expected << name;
+        }
+        const auto groups = model.getCategoriesWithChannels();
+        QCOMPARE(groups.size(), 1);
+        const auto channels = groups[0].toMap().value(QStringLiteral("channels")).toList();
+        QStringList names;
+        for (const auto& c : channels) names << c.toMap().value("displayName").toString();
+        QCOMPARE(names, expected);
+        QCOMPARE(channels[0].toMap().value("roomId").toString(), QStringLiteral("!r0:t"));
+        QCOMPARE(channels[1].toMap().value("roomId").toString(), QStringLiteral("!zz:t"));
     }
 
     // ── Last-opened channel per server (util/ChannelRestore.h) ───────────

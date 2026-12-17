@@ -67,6 +67,7 @@
 // reproduce the row count and none of the timing, and the timing is where
 // the bottom-anchor bug lived.
 #include "model/MessageModel.h"
+#include "util/MarkdownParser.h"
 
 // The REAL member model, out of bsfchat-lib. MemberList.qml's rows are
 // driven by it in production and are driven by it here — only the connection
@@ -344,6 +345,12 @@ public:
     }
     Q_INVOKABLE bool canEditMessage(const QString& = {}) const { return true; }
     Q_INVOKABLE void retryLocalEcho(const QString& = {}) {}
+    // The real renderer, as ServerConnection::composerHtml.
+    Q_INVOKABLE QString composerHtml(const QString& text) const
+    {
+        const QString html = MarkdownParser::toHtml(text);
+        return html == MarkdownParser::plainToHtml(text) ? QString() : html;
+    }
     Q_INVOKABLE void cancelMediaUpload(const QString& = {}) {}
     Q_INVOKABLE bool isEventPinned(const QString& = {}, const QString& = {}) const
     {
