@@ -892,6 +892,7 @@ Rectangle {
         }
 
         ScrollView {
+            id: inputScroll
             Layout.fillWidth: true
             Layout.fillHeight: true
 
@@ -913,8 +914,12 @@ Rectangle {
                     font: inputArea.font
                     text: "Message #" + inputRoot.roomName
                     elide: Text.ElideRight
-                    elideWidth: Math.max(0, inputArea.width - inputArea.leftPadding
-                                            - inputArea.rightPadding - 2)
+                    // From the composer's width, not the TextArea's or the
+                    // ScrollView's: both follow the TextArea's implicit
+                    // width, which includes the placeholder — a binding
+                    // loop. 160 covers the attach and emoji buttons, the
+                    // row's margins and the text padding.
+                    elideWidth: Math.max(0, inputRoot.width - 160)
                 }
 
                 Accessible.role: Accessible.EditableText
