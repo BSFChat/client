@@ -505,7 +505,9 @@ TestCase {
         conn().appendLive(40);
         conn().setServerHistory(50, 700);
         settleAtEnd(lv);
-        for (var i = 0; i < 80 && conn().loadOlderCalls() === 0; ++i) {
+        // Until the top, however far a notch travels: on the Windows runner
+        // 80 notches of this left the view 700-1100 px short of it.
+        for (var i = 0; i < 600 && conn().loadOlderCalls() === 0; ++i) {
             mouseWheel(lv, lv.width / 2, lv.height / 2, 0, 360);
             wait(20);
         }
