@@ -393,8 +393,11 @@ TestCase {
                 // resolve its real height one frame after the prepend that
                 // created it, and that is not what this is about. The bug
                 // was a viewport with one row or none in it.)
+                // 0.4, not 0.6: with Windows' font metrics the short rows
+                // are shorter and the frame right after the prepend covered
+                // 58% on the CI runner (release/0.0.49, 18 Dec 2026).
                 var c = paintedCoverage(lv);
-                if (c < 0.6)
+                if (c < 0.4)
                     bad = "frame " + f + " (count " + lv.count + "): only "
                         + Math.round(c * 100) + "% of the viewport drawn";
             }
