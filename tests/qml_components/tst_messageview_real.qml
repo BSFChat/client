@@ -486,9 +486,14 @@ TestCase {
                + " (was " + y + ", end " + endY + ")");
         // Wheeling back DOWN into the end band is reaching the end: that
         // re-pins, and the next message is followed.
-        for (var i = 0; i < 6; ++i) {
+        // Until the end is on screen, not a fixed six notches: how far a
+        // notch travels depends on the platform and on how slow the build
+        // is (the macOS sanitizer run of v0.0.49-rc.9 fell short once).
+        for (var i = 0; i < 60; ++i) {
             mouseWheel(lv, lv.width / 2, lv.height / 2, 0, -120);
             wait(30);
+            if (i >= 5 && Math.abs(rowBottomInViewport(lv, lv.count - 1) - lv.height) < 2)
+                break;
         }
         tryVerify(function() { return !lv.moving; }, 3000);
         conn().appendLive(1);
