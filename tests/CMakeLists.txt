@@ -1336,6 +1336,21 @@ if(BSFCHAT_ENABLE_VOICE)
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
+# Quitting must not crash: App has to destroy PushManager, NotificationManager
+# and ServerManager (with its ServerConnections) before the Settings they all
+# point at. The real App from bsfchat-lib with one restored sign-in; scratch
+# settings, in-memory secret store, a server address nothing listens on. The
+# order is asserted directly, and the asan+ubsan job sees the use-after-free
+# itself.
+if(NOT ANDROID AND NOT IOS)
+    qt_add_executable(test_app_teardown test_app_teardown.cpp)
+    target_include_directories(test_app_teardown PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(test_app_teardown PRIVATE bsfchat-lib Qt6::Test)
+    add_test(NAME test_app_teardown COMMAND test_app_teardown)
+    set_tests_properties(test_app_teardown PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
 # Auth first: the app's BSFChat ID session. Single-use refresh tokens must be
 # requested one at a time and saved before use, or two joins at once sign the
 # user out everywhere. Fake transport and an in-memory secret store: no

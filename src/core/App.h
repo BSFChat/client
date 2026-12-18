@@ -20,6 +20,8 @@ public:
     PushManager* pushManager() const { return m_pushManager; }
 
 private:
+    // Created in this order, destroyed by ~App in the reverse of it: each
+    // one holds raw pointers to those above. Add a new member to ~App too.
     Settings* m_settings;
     ServerManager* m_serverManager;
     NotificationManager* m_notificationManager;
