@@ -306,7 +306,10 @@ void NotificationManager::onMessageReceived(const QString& roomId,
     // bypass this — if someone pinged you directly, you want to see it
     // even if the app is focused.
     const bool isActiveServer = (m_serverManager->activeServer() == sender);
-    const bool isActiveRoom = isActiveServer && (sender->activeRoomId() == roomId);
+    // The voice room's view replaces the timeline: a text room that is still
+    // "active" underneath it is not on screen.
+    const bool isActiveRoom = isActiveServer && (sender->activeRoomId() == roomId)
+                              && !sender->viewingVoiceRoom();
     const bool windowFocused =
         (QGuiApplication::focusWindow() != nullptr)
         && (!m_window || QGuiApplication::focusWindow() == m_window.data());

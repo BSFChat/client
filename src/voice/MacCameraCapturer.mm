@@ -1,4 +1,5 @@
 #include "voice/MacCameraCapturer.h"
+#include "voice/CameraCapturePreset.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
@@ -92,7 +93,7 @@ QVariantList MacCameraCapturer::availableCameras() const
     return out;
 }
 
-void MacCameraCapturer::start(int index)
+void MacCameraCapturer::start(int index, int maxWidth)
 {
     if (m_active) return;
 
@@ -126,6 +127,21 @@ void MacCameraCapturer::start(int index)
     [session beginConfiguration];
     session.sessionPreset = AVCaptureSessionPreset640x480;
     if ([session canAddInput:input]) [session addInput:input];
+    // 640x480 above is the size every camera has. Go up to what the setting
+    // asks for now that the session knows the device and can say whether it
+    // supports it.
+    AVCaptureSessionPreset wantedPreset = nil;
+    switch (campreset::forMaxWidth(maxWidth)) {
+    case campreset::Size::Hd1080: wantedPreset = AVCaptureSessionPreset1920x1080; break;
+    case campreset::Size::Hd720:  wantedPreset = AVCaptureSessionPreset1280x720; break;
+    case campreset::Size::Vga:    break;
+    }
+    if (wantedPreset && [session canSetSessionPreset:wantedPreset]) {
+        session.sessionPreset = wantedPreset;
+    } else if (wantedPreset == AVCaptureSessionPreset1920x1080
+               && [session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
+        session.sessionPreset = AVCaptureSessionPreset1280x720;
+    }
 
     AVCaptureVideoDataOutput* output = [[AVCaptureVideoDataOutput alloc] init];
     output.alwaysDiscardsLateVideoFrames = YES;

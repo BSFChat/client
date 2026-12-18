@@ -227,6 +227,8 @@ void AudioEngine::prepareThread() {
     // by a QML binding and must only ever be touched from here.
     connect(m_worker, &AudioWorker::captureStalledChanged,
             this, &AudioEngine::captureStalledChanged, Qt::QueuedConnection);
+    connect(m_worker, &AudioWorker::playbackFailedChanged,
+            this, &AudioEngine::playbackFailedChanged, Qt::QueuedConnection);
     connect(m_worker, &AudioWorker::deviceInUseChanged, this,
             [](bool input, const QString& description) {
                 auto& status = bsfchat::AudioDeviceStatus::instance();

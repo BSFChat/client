@@ -396,6 +396,18 @@ void MacScreenCapturer::_onPickerSelection(SCContentFilter* filter)
     emit sourceSelected();
 }
 
+void MacScreenCapturer::cancelPicker()
+{
+    if (!m_pickerPending) return;
+    // From here _onPickerSelection() ignores whatever it returns.
+    m_pickerPending = false;
+    qInfo("[mac-capture] picker no longer wanted");
+    if (m_active) return;   // stop() closes the running share's session
+    if (@available(macOS 14.0, *)) {
+        [SCContentSharingPicker sharedPicker].active = NO;
+    }
+}
+
 void MacScreenCapturer::_onPickerCancel()
 {
     qInfo("[mac-capture] picker cancelled");

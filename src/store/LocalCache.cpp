@@ -1,4 +1,5 @@
 #include "store/LocalCache.h"
+#include "store/RoomTimelineCache.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -433,6 +434,14 @@ void LocalCache::recordSync(const bsfchat::SyncResponse& response)
     roomSeen.prepare(QStringLiteral(
         "INSERT INTO rooms (room_id, unread_count) VALUES (?, 0) "
         "ON CONFLICT(room_id) DO NOTHING"));
+    // A stored timeline window is written only when its room is left, but
+    // the token moves on every sync. Once this batch has events the stored
+    // window lacks, resuming from the new token would put them after a hole
+    // that the first sync then vouches for (store/RoomTimelineCache.h). So
+    // the window goes, in the same transaction as the token; the next room
+    // switch writes a complete one again.
+    QSqlQuery dropWindow(db);
+    dropWindow.prepare(QStringLiteral("DELETE FROM timeline WHERE room_id = ?"));
 
     bool ok = true;
     for (const auto& [roomIdStr, joined] : response.rooms.join) {
@@ -447,6 +456,14 @@ void LocalCache::recordSync(const bsfchat::SyncResponse& response)
             roomSeen.bindValue(0, roomId);
             if (!roomSeen.exec()) { ok = false; break; }
         }
+
+        for (const auto& ev : joined.timeline.events) {
+            if (!bsfchat::client::RoomTimelineCache::cacheable(ev)) continue;
+            dropWindow.bindValue(0, roomId);
+            if (!dropWindow.exec()) ok = false;
+            break;
+        }
+        if (!ok) break;
 
         // Only state events are snapshotted. Timeline events are the
         // server's job to replay from the token, and caching them would

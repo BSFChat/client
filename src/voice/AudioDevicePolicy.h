@@ -193,4 +193,53 @@ private:
     qint64 m_armedAtMs = -1;  // -1 == idle
 };
 
+// When to reopen a direction that should be running and is not. One per
+// direction, asked on every health check.
+//
+// A device that was resolved but whose open FAILED (a Bluetooth profile
+// mid-switch, another app holding it exclusively, a sound server
+// restarting) counts as "not running" exactly like a stream that died
+// later. It used not to: the retry required the direction to be open
+// already, so one failed open was final for the rest of the call.
+//
+// A stream that opens and then dies is retried every kIntervalMs. One that
+// will not open at all backs off to kMaxIntervalMs, because an open can
+// block the audio thread and a busy device may stay busy for hours.
+class ReopenGate {
+public:
+    static constexpr qint64 kIntervalMs = 3000;
+    static constexpr qint64 kMaxIntervalMs = 30000;
+
+    // `wanted`: a device is resolved for this direction. True means the
+    // caller must reopen it now.
+    bool due(bool wanted, bool open, bool healthy, qint64 nowMs)
+    {
+        if (!wanted || (open && healthy)) {
+            m_closedTries = 0;
+            return false;
+        }
+        if (open) m_closedTries = 0;
+        qint64 wait = kIntervalMs;
+        for (int i = 1; i < m_closedTries && wait < kMaxIntervalMs; ++i)
+            wait *= 2;
+        if (nowMs - m_lastMs < qMin(wait, kMaxIntervalMs)) return false;
+        m_lastMs = nowMs;
+        if (!open) ++m_closedTries;
+        return true;
+    }
+
+    void reset() { *this = ReopenGate(); }
+
+private:
+    qint64 m_lastMs = -1'000'000;
+    int m_closedTries = 0;
+};
+
+// The "In use:" caption for one direction: the chosen device only while
+// its stream is actually open.
+inline QString shownInUse(const QString& chosenDescription, bool open)
+{
+    return open ? chosenDescription : QString();
+}
+
 } // namespace bsfchat::voice

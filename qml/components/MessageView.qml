@@ -327,6 +327,14 @@ Rectangle {
                 Text {
                     textFormat: Text.PlainText
                     text: serverManager.activeServer ? serverManager.activeServer.activeRoomName : ""
+                    // Its own width when there is room, elided when there is
+                    // not: at its full implicit width a long channel name
+                    // pushed the pin, search and member buttons off the end
+                    // of the header.
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: implicitWidth
+                    Layout.minimumWidth: Math.min(implicitWidth, 80)
                     font.family: Theme.fontSans
                     font.pixelSize: Theme.fontSize.lg
                     font.weight: Theme.fontWeight.semibold
@@ -598,6 +606,20 @@ Rectangle {
                     else appSettings.setLastReadTs(_currentRoomId, ts);
                 }
 
+                // Rows count as read only while someone can be reading them:
+                // the timeline is on screen (not swapped out for the voice
+                // room's view, which keeps the text room active underneath)
+                // and the window is the active one. The connection's own
+                // viewingVoiceRoom is checked as well as `visible`, because
+                // the shells flip it before the page swap lands.
+                function _timelineOnScreen() {
+                    var s = serverManager.activeServer;
+                    if (s && s.viewingVoiceRoom === true) return false;
+                    if (!messageViewRoot.visible) return false;
+                    var w = messageListView.Window.window;
+                    return !w || w.active;
+                }
+
                 // Continuously refresh the persisted last-read marker
                 // while the user is parked at the bottom of the loaded
                 // history. Called from `onCountChanged` whenever new
@@ -611,6 +633,7 @@ Rectangle {
                 function _persistLastReadIfAtBottom() {
                     if (!atBottom) return;
                     if (!_currentRoomId) return;
+                    if (!_timelineOnScreen()) return;
                     var mm = messageModelRef;   // never the view's `model`
                     if (!mm) return;
                     if (mm !== _currentModel) return;   // see above
@@ -809,6 +832,25 @@ Rectangle {
                 // so the working form reports as a missing property. (Do not
                 // start a comment line in this file with the linter's own
                 // name, either — it reads that as a directive.)
+                // Back on screen at the bottom: what arrived meanwhile has
+                // now been seen.
+                Connections {
+                    target: messageListView.Window.window
+                    ignoreUnknownSignals: true
+                    function onActiveChanged() { messageListView._persistLastReadIfAtBottom(); }
+                }
+                Connections {
+                    target: messageViewRoot
+                    function onVisibleChanged() { messageListView._persistLastReadIfAtBottom(); }
+                }
+                Connections {
+                    target: serverManager.activeServer
+                    ignoreUnknownSignals: true
+                    function onViewingVoiceRoomChanged() {
+                        messageListView._persistLastReadIfAtBottom();
+                    }
+                }
+
                 Connections {
                     target: Application
                     function onStateChanged() {
@@ -879,6 +921,13 @@ Rectangle {
                 // jump back toward the bottom after pagination.
                 property real paginationAnchorContentHeight: -1
                 property real paginationAnchorContentY: 0
+                // The row the reader is looking at, and where it sits in the
+                // viewport. Restoring THAT row's offset is what keeps the
+                // reader in place: whether Qt pushes the loaded rows down or
+                // moves originY up instead depends on where row 0 was when
+                // the insert happened, and contentY reads the same in both.
+                property string _paginationAnchorEventId: ""
+                property real _paginationAnchorOffset: 0
                 readonly property int paginationTriggerPx: 200
 
                 // ── Which growth is the prepend? (U-M1, U-M2) ─────────
@@ -910,12 +959,30 @@ Rectangle {
                     _paginationAnchorCount = count;
                     _paginationRequested = true;
                     _paginationLanded = false;
+                    _recordPaginationAnchorRow();
+                }
+
+                // Re-taken whenever the view moves while the request is in
+                // flight: the reader (or a jump to the end) may be somewhere
+                // else entirely by the time the page lands.
+                function _recordPaginationAnchorRow() {
+                    _paginationAnchorEventId = "";
+                    var idx = indexAt(width / 2, contentY + height / 2);
+                    if (idx < 0) idx = indexAt(width / 2, contentY + 1);
+                    var it = idx >= 0 ? itemAtIndex(idx) : null;
+                    // The delegate's own alias; an unsent echo has no id and
+                    // cannot anchor.
+                    var eid = it && it.bubble ? it.bubble.eventId : "";
+                    if (!eid) return;
+                    _paginationAnchorEventId = eid;
+                    _paginationAnchorOffset = it.y - contentY;
                 }
 
                 function _disarmPaginationAnchor() {
                     paginationAnchorContentHeight = -1;
                     _paginationRequested = false;
                     _paginationLanded = false;
+                    _paginationAnchorEventId = "";
                 }
 
                 Connections {
@@ -1076,10 +1143,39 @@ Rectangle {
                     atBottom = live;
                     var mm = messageModelRef;
                     if (mm) {
+                        // A thumb dragged UP is leaving the end even while it
+                        // is still inside the tolerance band; only the very
+                        // end, or a drag downward into the band, re-pins.
+                        var userDriven = _userDrivenScroll();
+                        var pin = live;
+                        if (userDriven && contentY < _lastContentY - 0.5
+                            && !_atVeryEnd())
+                            pin = false;
                         followEnd = mm.followEndAfterContentYSample(
-                            followEnd, _userDrivenScroll(), live);
+                            followEnd, userDriven, pin);
                     }
-                    if (!initialLoad && contentY < paginationTriggerPx) {
+                    _lastContentY = contentY;
+                    if (_paginationRequested && !_paginationLanded) {
+                        paginationAnchorContentY = contentY;
+                        _recordPaginationAnchorRow();
+                    }
+                    // Only a reader who has LEFT the end is scrolling toward
+                    // the top. While followEnd holds, a contentY near the top
+                    // is layout: the bottom-anchor margin falling away when a
+                    // short cached window is joined by the first /messages
+                    // page snaps contentY to the top for an instant, and
+                    // treating that as a scroll armed a back-pagination
+                    // anchored on the transient top. When that page landed
+                    // the "restore" put the view at the top of the history,
+                    // or thousands of pixels past the end with nothing drawn
+                    // (first open of a busy channel).
+                    // Measured from originY, like _isAtEnd(): the top of the
+                    // content is at originY, which ListView moves by
+                    // whatever it estimates as rows come and go. A bare
+                    // contentY never got under the trigger when originY sat
+                    // above it, and scrolling to the top loaded nothing.
+                    if (!initialLoad && !followEnd
+                        && contentY - originY < paginationTriggerPx) {
                         _maybeLoadOlder();
                     }
                 }
@@ -1305,7 +1401,7 @@ Rectangle {
                         bubble.openContextMenuFromKeyboard();
                         return;
                     }
-                    if (mods === 0 && k === Qt.Key_R) {
+                    if (mods === 0 && k === Qt.Key_R && bubble.eventId !== "") {
                         bubble.replyRequested(bubble.eventId, bubble.body,
                                               bubble.senderDisplayName);
                         return;
@@ -1320,9 +1416,16 @@ Rectangle {
                         bubble.deleteRequested(bubble.eventId);
                         return;
                     }
+                    // A failed send has no event to delete; Del discards it.
+                    if (mods === 0 && (k === Qt.Key_Delete || k === Qt.Key_Backspace)
+                        && bubble.eventId === "" && bubble.localId !== ""
+                        && bubble.deliveryState === 2) {
+                        bubble.discardRequested(bubble.localId);
+                        return;
+                    }
                     // `+` however the layout produces it (Shift+= on US keys,
                     // a dedicated key elsewhere, the keypad).
-                    if (event.text === "+" || k === Qt.Key_Plus) {
+                    if ((event.text === "+" || k === Qt.Key_Plus) && bubble.eventId !== "") {
                         _kbPopupPending = true;
                         bubble.openReactPicker();
                         return;
@@ -1357,7 +1460,15 @@ Rectangle {
                 // preemptively flip it false here — a short wheel tick that
                 // happens to land inside the end band shouldn't be punished
                 // by having atBottom first set false and then back true.
+                property real _movementStartY: 0
+                property real _lastContentY: 0
+                function _atVeryEnd() {
+                    return contentY >= TimelineOverlay.restingContentY(
+                        originY, topMargin, contentHeight, height) - 1;
+                }
+
                 onMovementStarted: {
+                    _movementStartY = contentY;
                     initialLoad = false;
                     scrollTimer.stop();
                     // User dragging / wheeling means they explicitly
@@ -1387,8 +1498,17 @@ Rectangle {
                 onMovementEnded: {
                     // The user let go. Where they landed IS their intent, so
                     // this is one of the few places allowed to set both.
+                    //
+                    // Direction matters. One wheel notch up from the end moves
+                    // less than bottomTolerance, so "inside the band" alone
+                    // re-pinned it and the next reflow yanked the reader back
+                    // down: a slow wheel could never leave the bottom. A move
+                    // UP keeps the pin only if it somehow ended at the very
+                    // end; a move down into the band is reaching the end and
+                    // re-pins as before.
                     atBottom = _isAtEnd();
-                    followEnd = atBottom;
+                    var movedUp = contentY < _movementStartY - 0.5;
+                    followEnd = atBottom && (!movedUp || _atVeryEnd());
                 }
 
                 // When content grows (new message, image loaded), auto-scroll
@@ -1411,6 +1531,7 @@ Rectangle {
                         // prepend's alone (U-M2).
                         paginationAnchorContentHeight = contentHeight;
                         paginationAnchorContentY = contentY;
+                        _recordPaginationAnchorRow();
                     }
                     var paginating = _paginationLanded
                                   && paginationAnchorContentHeight >= 0
@@ -1433,6 +1554,19 @@ Rectangle {
                         return;
                     }
                     if (!paginating) return;
+                    var amm = messageModelRef;
+                    var aidx = _paginationAnchorEventId !== "" && amm
+                        ? amm.indexForEventId(_paginationAnchorEventId) : -1;
+                    var aitem = aidx >= 0 ? itemAtIndex(aidx) : null;
+                    if (aitem) {
+                        // Put the row the reader was looking at back where it
+                        // was in the viewport, whichever way Qt laid out the
+                        // insert.
+                        var want = aitem.y - _paginationAnchorOffset;
+                        if (Math.abs(contentY - want) >= 1) contentY = want;
+                        _disarmPaginationAnchor();
+                        return;
+                    }
                     {
                         var delta = contentHeight - paginationAnchorContentHeight;
                         // Has Qt already shifted contentY to compensate for the
@@ -1705,7 +1839,14 @@ Rectangle {
                 }
 
                 delegate: Column {
+                    // Clear of the scroll bar, which overlays the list's right
+                    // edge: file cards and wrapped text ran under it. A fixed
+                    // reservation, not one tied to the bar's visibility — see
+                    // ThemedScrollBar.reservedWidth. On a phone the bar is a
+                    // transient non-interactive hairline and the width is
+                    // worth more.
                     width: messageListView.width
+                           - (Theme.isMobile ? 0 : verticalScrollBar.reservedWidth)
                     spacing: 0
                     // For keyboard navigation (_kbFocusIndex).
                     readonly property alias bubble: rowBubble
@@ -1816,6 +1957,7 @@ Rectangle {
                         body: model.body
                         formattedBody: model.formattedBody
                         revealedBody: model.revealedBody || ""
+                        previewBody: model.previewBody || ""
                         plainBody: model.plainBody === true
                         timestamp: model.timestamp
                         msgtype: model.msgtype
@@ -1863,9 +2005,21 @@ Rectangle {
                             messageProfileCard.open();
                         }
                         onEditRequested: (targetId, currentBody) => {
-                            messageInput.beginEditing(targetId, currentBody);
+                            // A spoiler message's body holds the hidden text
+                            // unmarked; editableBody wraps it back in
+                            // ||…|| so saving keeps it a spoiler.
+                            var es = serverManager.activeServer;
+                            var editable = (es && es.messageModel)
+                                ? es.messageModel.editableBody(targetId) : "";
+                            messageInput.beginEditing(targetId,
+                                                      editable !== "" ? editable : currentBody);
                         }
                         onReplyRequested: (targetId, body, senderName) => {
+                            // The spoiler-safe text for the reply banner.
+                            var rs = serverManager.activeServer;
+                            var ep = (rs && rs.messageModel)
+                                ? rs.messageModel.eventPreview(targetId) : null;
+                            if (ep && ep.body !== undefined) body = ep.body;
                             var preview = body.length > 80 ? body.substring(0, 80) + "\u2026" : body;
                             messageInput.beginReplying(targetId, senderName, preview);
                         }
@@ -2422,7 +2576,8 @@ Rectangle {
                     required property int index
                     width: ListView.view.width
                     height: 66
-                    color: pinRowHover.containsMouse ? Theme.bg2 : "transparent"
+                    color: pinRowHover.containsMouse || unpinMouse.containsMouse
+                           ? Theme.bg2 : "transparent"
                     Behavior on color { ColorAnimation { duration: Theme.motion.fastMs } }
 
                     // Look up the pinned event's preview fields from the
@@ -2433,6 +2588,29 @@ Rectangle {
                         if (!s || !s.messageModel) return null;
                         var p = s.messageModel.eventPreview(modelData);
                         return (p && p.sender !== undefined) ? p : null;
+                    }
+
+                    // Declared BEFORE the row's contents, so it sits under
+                    // them: declared after, it covered the Unpin button and
+                    // every click on the "x" jumped to the message instead.
+                    MouseArea {
+                        id: pinRowHover
+                        Accessible.role: Accessible.ListItem
+                        Accessible.name: preview && preview.body && preview.body.length > 0
+                            ? qsTr("Pinned: %1").arg(preview.body)
+                            : qsTr("A pinned message that has not loaded yet")
+                        Accessible.description: qsTr("Go to it in the timeline")
+                        Accessible.onPressAction: {
+                            messageListView.jumpToLoadedEvent(modelData);
+                            pinnedPopover.close();
+                        }
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            messageListView.jumpToLoadedEvent(modelData);
+                            pinnedPopover.close();
+                        }
                     }
 
                     ColumnLayout {
@@ -2476,7 +2654,8 @@ Rectangle {
                                 size: 12
                                 color: unpinMouse.containsMouse
                                     ? Theme.danger : Theme.fg3
-                                opacity: (Theme.isMobile || pinRowHover.containsMouse)
+                                opacity: (Theme.isMobile || pinRowHover.containsMouse
+                                          || unpinMouse.containsMouse)
                                     ? 1.0 : 0.0
                                 Behavior on opacity { NumberAnimation { duration: Theme.motion.fastMs } }
                                 MouseArea {
@@ -2520,25 +2699,6 @@ Rectangle {
                         }
                     }
 
-                    MouseArea {
-                        id: pinRowHover
-                        Accessible.role: Accessible.ListItem
-                        Accessible.name: preview && preview.body && preview.body.length > 0
-                            ? qsTr("Pinned: %1").arg(preview.body)
-                            : qsTr("A pinned message that has not loaded yet")
-                        Accessible.description: qsTr("Go to it in the timeline")
-                        Accessible.onPressAction: {
-                            messageListView.jumpToLoadedEvent(modelData);
-                            pinnedPopover.close();
-                        }
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            messageListView.jumpToLoadedEvent(modelData);
-                            pinnedPopover.close();
-                        }
-                    }
                 }
             }
 
@@ -2628,7 +2788,8 @@ Rectangle {
         onClosed: messageListView._kbRestoreSoon()
         parent: Overlay.overlay
         anchors.centerIn: Overlay.overlay
-        width: 420
+        // Fits a phone: the margin ForwardDialog keeps.
+        width: Math.min(420, (parent ? parent.width : 420) - 32)
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         padding: Theme.sp.s7
@@ -2809,7 +2970,7 @@ Rectangle {
         id: editHistoryDialog
         parent: Overlay.overlay
         anchors.centerIn: Overlay.overlay
-        width: 480
+        width: Math.min(480, (parent ? parent.width : 480) - 32)
         height: Math.min(parent ? parent.height * 0.7 : 480, 560)
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside

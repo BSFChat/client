@@ -367,9 +367,17 @@ Rectangle {
                     }
                 }
 
-                ToolTip.visible: hoverArea.containsMouse
-                ToolTip.text: model.displayName || ""
-                ToolTip.delay: 400
+                // A server names itself, so its name is shown as plain
+                // text — never as markup a hovering client would fetch
+                // from. Beside the rail rather than above the tile, where
+                // the default placement covered the server above it.
+                PlainToolTip {
+                    visible: hoverArea.containsMouse && text !== ""
+                    text: model.displayName || ""
+                    delay: 400
+                    x: parent.width + Theme.sp.s2
+                    y: (parent.height - height) / 2
+                }
             }
         }
 
@@ -651,7 +659,7 @@ Rectangle {
 
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: 400
+        width: Math.min(400, (parent ? parent.width : 400) - 32)
         modal: true
         title: ""
 

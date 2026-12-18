@@ -910,17 +910,20 @@ Rectangle {
                     visible: !!serverManager.activeServer
                     Layout.alignment: Qt.AlignVCenter
 
-                    ToolTip.visible: settingsGearMouse.containsMouse
-                    ToolTip.delay: 400
                     // Names the account in the tooltip as well as in the modal.
                     // Hovering the thing that is not working is the cheapest
                     // possible step, and "which account am I?" is the question
                     // the incident turned on.
-                    ToolTip.text: settingsGear.unlocked
-                        ? "Server Settings"
-                        : ("Server Settings — not available to "
-                           + (serverManager.activeServer
-                              ? serverManager.activeServer.userId : ""))
+                    // Plain text: it carries the account's user id.
+                    PlainToolTip {
+                        visible: settingsGearMouse.containsMouse
+                        delay: 400
+                        text: settingsGear.unlocked
+                            ? "Server Settings"
+                            : ("Server Settings — not available to "
+                               + (serverManager.activeServer
+                                  ? serverManager.activeServer.userId : ""))
+                    }
 
                     // Icon.qml ignores every icon, on the grounds that an
                     // icon is ornament inside a named control. This one is
@@ -2693,12 +2696,15 @@ Rectangle {
                     // Hovering the block gives the un-elided id without
                     // opening anything. The menu below is the one-click answer;
                     // this is the zero-click one, and it costs nothing.
-                    ToolTip.visible: userInfoMouse.containsMouse
-                    ToolTip.delay: 600
-                    ToolTip.text: serverManager.activeServer
-                        ? (serverManager.activeServer.displayName + "\n"
-                           + serverManager.activeServer.userId)
-                        : ""
+                    // Plain text: a display name is whatever its owner typed.
+                    PlainToolTip {
+                        visible: userInfoMouse.containsMouse && text !== ""
+                        delay: 600
+                        text: serverManager.activeServer
+                            ? (serverManager.activeServer.displayName + "\n"
+                               + serverManager.activeServer.userId)
+                            : ""
+                    }
 
                     MouseArea {
                         id: userInfoMouse
@@ -3504,7 +3510,7 @@ Rectangle {
         id: deleteChannelConfirm
         parent: Overlay.overlay
         anchors.centerIn: Overlay.overlay
-        width: 400
+        width: Math.min(400, (parent ? parent.width : 400) - 32)
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         padding: Theme.sp.s7
@@ -3739,6 +3745,15 @@ Rectangle {
         property string categoryId: ""          // where to place a text/voice channel
         property alias nameField: nameInput
         property bool makePrivate: false        // only used for text/voice
+        // On a server that does not hide the channel itself, private needs
+        // MANAGE_ROLES (a second write); offering it to anyone else only
+        // ends with the channel deleted again.
+        readonly property bool canMakePrivate: {
+            var s = serverManager.activeServer;
+            if (!s) return false;
+            s.permissionsGeneration;   // dependency: invokable below
+            return s.canCreatePrivateChannel();
+        }
 
         readonly property string promptTitle: kind === "category" ? "Create Category"
                                              : kind === "voice"   ? "Create Voice Channel"
@@ -3763,7 +3778,8 @@ Rectangle {
             } else {
                 var voice = createPrompt.kind === "voice";
                 serverManager.activeServer.createChannelInCategory(
-                    name, createPrompt.categoryId, voice, createPrompt.makePrivate);
+                    name, createPrompt.categoryId, voice,
+                    createPrompt.makePrivate && createPrompt.canMakePrivate);
             }
             createPrompt.close();
         }
@@ -3844,7 +3860,10 @@ Rectangle {
                         font.pixelSize: Theme.fontSize.md
                     }
                     Text {
-                        text: "Only roles that explicitly allow View channel will see it."
+                        text: createPrompt.canMakePrivate
+                            ? "Only roles that explicitly allow View channel will see it."
+                            : "Needs the Manage Roles permission on this server."
+                        textFormat: Text.PlainText
                         color: Theme.fg2
                         font.pixelSize: Theme.fontSize.sm
                         wrapMode: Text.WordWrap
@@ -3859,7 +3878,8 @@ Rectangle {
                     Accessible.name: qsTr("Private channel")
                     Accessible.description: qsTr(
                         "Only roles that explicitly allow View channel will see it")
-                    checked: createPrompt.makePrivate
+                    enabled: createPrompt.canMakePrivate
+                    checked: createPrompt.makePrivate && createPrompt.canMakePrivate
                     onToggled: createPrompt.makePrivate = checked
                 }
             }
@@ -3977,7 +3997,7 @@ Rectangle {
         id: newDmPrompt
         parent: Overlay.overlay
         anchors.centerIn: Overlay.overlay
-        width: 400
+        width: Math.min(400, (parent ? parent.width : 400) - 32)
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         padding: Theme.sp.s7

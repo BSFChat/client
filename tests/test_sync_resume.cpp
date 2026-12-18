@@ -328,6 +328,35 @@ private slots:
         QCOMPARE(capped.last().event_id, "$msg" + std::to_string(n - 1));
     }
 
+    // A window is written when its room is left; the token on every sync.
+    // Resuming from a token newer than a stored window would append the next
+    // live event after a hole the first sync then vouches for, and the
+    // room's open fill would put the missing messages ABOVE older rows. So a
+    // sync carrying events for a room drops that room's stored window with
+    // the same commit that moves the token.
+    void testSyncWithNewEventsDropsTheStaleWindow()
+    {
+        LocalCache cache;
+        QVERIFY(cache.open(QStringLiteral("@josh:h"), QStringLiteral("https://h")));
+        cache.recordSync(initialSync("s7"));
+        cache.recordTimeline(QStringLiteral("!general:server"),
+                             {messageEvent("!general:server", 1)});
+        cache.recordTimeline(QStringLiteral("!random:server"),
+                             {messageEvent("!random:server", 2)});
+
+        bsfchat::SyncResponse next;
+        next.next_batch = "s8";
+        next.rooms.join["!general:server"].timeline.events.push_back(
+            messageEvent("!general:server", 3));
+        // A room in the batch without timeline events keeps its window.
+        next.rooms.join["!random:server"].unread_count = 0;
+        cache.recordSync(next);
+
+        QCOMPARE(cache.syncToken(), QStringLiteral("s8"));
+        QVERIFY(!cache.timelines().contains(QStringLiteral("!general:server")));
+        QVERIFY(cache.timelines().contains(QStringLiteral("!random:server")));
+    }
+
     void testClearAllDropsTheTimelineToo()
     {
         LocalCache cache;

@@ -3701,6 +3701,175 @@ private slots:
                      "PlainToolTip):\n  ") + offenders.join(QStringLiteral("\n  "))));
     }
 
+    // Role colours go to the server inside updateServerRoles(QJsonArray). A
+    // QML `color` value converts to a JSON object there, the server answers
+    // "color must be a string", and Add role failed every time. Every colour
+    // property that can seed a role write must be a string.
+    void roleColoursWrittenToTheServerAreStrings()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ServerSettings.qml")));
+        static const QRegularExpression colorTyped(
+            QStringLiteral(R"(property\s+color\s+(defaultRoleColor|roleScratchColor)\b)"));
+        QVERIFY2(!colorTyped.match(src).hasMatch(),
+                 "a role colour property is typed `color`; it serialises as an object");
+        QVERIFY(src.contains(QLatin1String("property string defaultRoleColor")));
+    }
+
+    // Enter in a field must not do what its disabled Save button refuses:
+    // ChannelSettings' name field sent an empty channel name on Enter.
+    void enterNeverBypassesADisabledSaveButton()
+    {
+        static const QRegularExpression bare(QStringLiteral(
+            R"(Keys\.on(?:Return|Enter)Pressed\s*:\s*(\w+)\.clicked\(\))"));
+        QStringList offenders;
+        for (const QString& path : filesUnder(QStringLiteral(BSFCHAT_QML_DIR),
+                                              QStringLiteral("*.qml"))) {
+            const QString src = withoutComments(readAll(path));
+            for (auto it = bare.globalMatch(src); it.hasNext();) {
+                const auto m = it.next();
+                const QString btn = m.captured(1);
+                // Only a button that can be disabled needs the guard.
+                if (src.contains(QRegularExpression(
+                        QStringLiteral(R"(id\s*:\s*)") + btn
+                        + QStringLiteral(R"(\s*\n\s*enabled\s*:)"))))
+                    offenders << QFileInfo(path).fileName() + QStringLiteral(": ") + btn;
+            }
+        }
+        QVERIFY2(offenders.isEmpty(),
+                 qPrintable(QStringLiteral("Enter clicks a button that can be disabled "
+                                           "without checking `enabled`: ")
+                            + offenders.join(QStringLiteral(", "))));
+    }
+
+    // The server evaluates ADD_REACTIONS (0x4000) per channel, so the override
+    // grid must offer it.
+    void channelOverridesOfferAddReactions()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ChannelSettings.qml")));
+        QVERIFY2(src.contains(QRegularExpression(QStringLiteral(R"(flag\s*:\s*0x4000)"))),
+                 "ChannelSettings has no Add reactions override");
+    }
+
+    // The slowmode box must re-read the stored value whenever it may be
+    // showing something else: on open, on a different channel, and when a
+    // write is refused. It did so only on creation and on a sync bump.
+    void slowmodeResyncsOnOpenChannelChangeAndRefusal()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ChannelSettings.qml")));
+        const qsizetype at = src.indexOf(QLatin1String("id: slowmodeCombo"));
+        QVERIFY(at >= 0);
+        const QString combo = src.mid(at, 4000);
+        for (const char* h : {"function onAboutToShow()", "function onRoomIdChanged()",
+                              "function onStateWriteFailed("})
+            QVERIFY2(combo.contains(QLatin1String(h)), h);
+        // A stored value outside the presets gets a row of its own.
+        QVERIFY(combo.contains(QLatin1String("_customLabel(")));
+    }
+
+    // Deleting a role takes it off every member; it is confirmed first.
+    void deletingARoleIsConfirmed()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ServerSettings.qml")));
+        const qsizetype btn = src.indexOf(QLatin1String("id: roleDeleteBtn"));
+        QVERIFY(btn >= 0);
+        const qsizetype click = src.indexOf(QLatin1String("onClicked:"), btn);
+        const QString handler = src.mid(click, 600);
+        QVERIFY2(handler.contains(QLatin1String("deleteRoleConfirm.open()")),
+                 "Delete role acts without a confirmation");
+        QVERIFY2(!handler.contains(QLatin1String("updateServerRoles")),
+                 "Delete role writes the role list straight from the button");
+        QVERIFY(src.contains(QRegularExpression(
+            QStringLiteral(R"(ConfirmDialog\s*\{\s*id\s*:\s*deleteRoleConfirm)"))));
+    }
+
+    // The server checks the screen-share caps at SERVER scope; a per-channel
+    // grant on the active channel must not unlock the editor.
+    void screenShareCapsAreGatedAtServerScope()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ServerSettings.qml")));
+        const QString gate = blockBody(
+            src, QStringLiteral(R"(readonly\s+property\s+bool\s+policyEditorEnabled\s*:\s*\{)"));
+        QVERIFY(!gate.isEmpty());
+        QVERIFY(gate.contains(QLatin1String("canManageChannel(\"\")")));
+        QVERIFY2(!gate.contains(QLatin1String("activeRoomId")),
+                 "the screen-share editor is gated on the active channel");
+    }
+
+    // On a server that does not hide a private channel itself, making one
+    // needs MANAGE_ROLES; the create prompt must not offer it otherwise.
+    void thePrivateChannelSwitchFollowsWhatTheServerAllows()
+    {
+        const QString src = withoutComments(readQml(QStringLiteral("/components/ChannelList.qml")));
+        QVERIFY(src.contains(QLatin1String("canCreatePrivateChannel()")));
+        QVERIFY(src.contains(QLatin1String("enabled: createPrompt.canMakePrivate")));
+    }
+
+    // One failed admin write, one message: with Server Settings open its
+    // inline banner reports it, and the global toast in main.qml stands down.
+    void aFailedAdminWriteIsReportedOnce()
+    {
+        // The toast lives in ConnectionErrorToasts, shared by both shells.
+        const QString shell = withoutComments(readQml(QStringLiteral("/components/ConnectionErrorToasts.qml")));
+        const QString handler = blockBody(shell, QStringLiteral(R"(function\s+onStateWriteFailed\b[^{]*\{)"));
+        QVERIFY2(handler.contains(QLatin1String("serverSettingsShowsWriteErrors")),
+                 "main.qml's stateWriteFailed toast does not defer to the Server Settings banner");
+        const QString settings = withoutComments(readQml(QStringLiteral("/components/ServerSettings.qml")));
+        QVERIFY(settings.contains(QLatin1String("serverSettingsShowsWriteErrors = visible")));
+    }
+
+    // The attached form, `ToolTip.text:`, renders through the style's one
+    // shared ToolTip, whose Text is AutoText and has no textFormat to set.
+    // It is for the app's own words. A reaction chip listing who reacted, a
+    // server tile showing the server's name and the own-profile block all
+    // bound user- or server-chosen strings to it, so `<img src=…>` in a
+    // display name was fetched by every client that hovered it. Those are
+    // PlainToolTips; this keeps the next one from going back.
+    void attachedToolTipsCarryNoUserText()
+    {
+        const QStringList qmlFiles = filesUnder(QStringLiteral(BSFCHAT_QML_DIR),
+                                                QStringLiteral("*.qml"));
+        QVERIFY2(!qmlFiles.isEmpty(), "no QML files found under BSFCHAT_QML_DIR");
+        static const QRegularExpression attached(
+            QStringLiteral(R"(^([ \t]*)ToolTip\.text\s*:)"),
+            QRegularExpression::MultilineOption);
+        static const QRegularExpression userText(QStringLiteral(
+            R"(\bmodel\.|\b(displayName|userId|senderDisplayName|emoji|entry|roomName|activeRoomName|topic)\b)"));
+        QStringList offenders;
+        int checked = 0;
+        for (const QString& path : qmlFiles) {
+            const QString src = commentsBlanked(readAll(path));
+            for (auto it = attached.globalMatch(src); it.hasNext();) {
+                const auto m = it.next();
+                const qsizetype indent = m.capturedLength(1);
+                // The binding: its own line, plus every following line
+                // indented deeper than it (a block or a wrapped ternary).
+                qsizetype end = src.indexOf(QLatin1Char('\n'), m.capturedEnd());
+                while (end >= 0) {
+                    const qsizetype next = src.indexOf(QLatin1Char('\n'), end + 1);
+                    const QString line = src.mid(end + 1, (next < 0 ? src.size() : next) - end - 1);
+                    if (line.trimmed().isEmpty()) break;
+                    qsizetype ws = 0;
+                    while (ws < line.size() && line.at(ws).isSpace()) ++ws;
+                    if (ws <= indent) break;
+                    end = next;
+                }
+                const QString expr = src.mid(m.capturedEnd(),
+                                             (end < 0 ? src.size() : end) - m.capturedEnd());
+                ++checked;
+                if (userText.match(expr).hasMatch())
+                    offenders << QStringLiteral("%1:%2: ToolTip.text:%3")
+                                     .arg(QFileInfo(path).fileName())
+                                     .arg(lineOf(src, m.capturedStart()))
+                                     .arg(expr.simplified().left(60));
+            }
+        }
+        QVERIFY2(checked > 20, "the scan found almost no attached tooltips; is the regex broken?");
+        QVERIFY2(offenders.isEmpty(),
+                 qPrintable(QStringLiteral(
+                     "attached ToolTip.text bound to user- or server-chosen text "
+                     "(use PlainToolTip):\n  ") + offenders.join(QStringLiteral("\n  "))));
+    }
+
 private:
     // The text between the braces of the first block whose opening matches
     // `opener` (which must end at that block's `{`). Null when there is none.

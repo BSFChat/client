@@ -537,4 +537,71 @@ QString revealSpoilers(const QString& sanitized)
     return out;
 }
 
+namespace {
+
+// Plain text of a run of SANITISED markup. `spoilerOpen`/`spoilerClose` wrap
+// each spoiler's own text; with `hideText` the text itself is replaced by
+// "spoiler". Tags are dropped, <br> and block ends become newlines, entities
+// are decoded.
+QString plainTextOf(const QString& html, bool hideText)
+{
+    const QLatin1String opener(kSpoilerOpen);
+    QString out;
+    out.reserve(html.size());
+    int textStart = 0;
+    auto flush = [&](int upTo) {
+        if (upTo > textStart) out += decodeEntities(html.mid(textStart, upTo - textStart));
+    };
+    int i = 0;
+    const int n = html.size();
+    while (i < n) {
+        if (html[i] != QLatin1Char('<')) { ++i; continue; }
+        const int gt = html.indexOf(QLatin1Char('>'), i);
+        if (gt < 0) break;
+        flush(i);
+        if (QStringView(html).mid(i).startsWith(opener)) {
+            const int end = matchingSpanEnd(html, i);
+            if (end > 0) {
+                if (hideText) {
+                    out += QStringLiteral("[spoiler]");
+                } else {
+                    const QString inner =
+                        html.mid(i + opener.size(), end - i - opener.size() - 7);
+                    out += QStringLiteral("||") + plainTextOf(inner, false)
+                           + QStringLiteral("||");
+                }
+                i = textStart = end;
+                continue;
+            }
+            // Unbalanced: never show what it hides.
+            if (hideText) {
+                out += QStringLiteral("[spoiler]");
+                return out;
+            }
+        }
+        const QStringView tag = QStringView(html).mid(i, gt - i + 1);
+        if (tag == QLatin1String("<br>") || tag == QLatin1String("</p>")
+            || tag == QLatin1String("</blockquote>") || tag == QLatin1String("</pre>")
+            || tag == QLatin1String("</li>"))
+            out += QLatin1Char('\n');
+        i = textStart = gt + 1;
+    }
+    flush(n);
+    return out;
+}
+
+} // namespace
+
+QString spoilerSafeText(const QString& sanitized)
+{
+    if (!sanitized.contains(QLatin1String(kSpoilerOpen))) return {};
+    return plainTextOf(sanitized, true).trimmed();
+}
+
+QString spoilerEditText(const QString& sanitized)
+{
+    if (!sanitized.contains(QLatin1String(kSpoilerOpen))) return {};
+    return plainTextOf(sanitized, false).trimmed();
+}
+
 } // namespace bsfchat::client

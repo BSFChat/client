@@ -350,6 +350,60 @@ private slots:
         // window from the previous one.
         QVERIFY(d.onEvent(10));
     }
+
+    // ---- reopening a direction that is not running ----
+
+    // Regression: a device whose open FAILED was never retried, because
+    // the retry required the stream to be open already.
+    void failedOpenIsRetriedWithBackoff()
+    {
+        ReopenGate g;
+        QVERIFY(g.due(/*wanted*/true, /*open*/false, /*healthy*/false, 0));
+        QVERIFY(!g.due(true, false, false, 2999));
+        QVERIFY(g.due(true, false, false, 3000));
+        // Still failing: the interval doubles...
+        QVERIFY(!g.due(true, false, false, 3000 + 5999));
+        QVERIFY(g.due(true, false, false, 3000 + 6000));
+        // ...12 s, 24 s, then the cap, and stays there.
+        qint64 t = 9000;
+        for (const qint64 wait : {12000, 24000, 30000, 30000, 30000}) {
+            QVERIFY(!g.due(true, false, false, t + wait - 1));
+            QVERIFY(g.due(true, false, false, t + wait));
+            t += wait;
+        }
+    }
+
+    void openButDeadIsRetriedAtTheShortInterval()
+    {
+        ReopenGate g;
+        QVERIFY(g.due(true, /*open*/true, /*healthy*/false, 0));
+        QVERIFY(!g.due(true, true, false, 2999));
+        QVERIFY(g.due(true, true, false, 3000));
+        QVERIFY(g.due(true, true, false, 6000));
+    }
+
+    void healthyOrUnwantedIsLeftAlone()
+    {
+        ReopenGate g;
+        QVERIFY(!g.due(true, true, true, 0));
+        QVERIFY(!g.due(false, false, false, 100000));
+        // Recovery resets the backoff.
+        ReopenGate h;
+        QVERIFY(h.due(true, false, false, 0));
+        QVERIFY(h.due(true, false, false, 3000));
+        QVERIFY(!h.due(true, true, true, 4000));
+        QVERIFY(h.due(true, false, false, 6000));
+        QVERIFY(!h.due(true, false, false, 8999));
+        QVERIFY(h.due(true, false, false, 9000));
+    }
+
+    // Regression: a device that failed to open was shown as "In use".
+    void onlyAnOpenDirectionIsShownInUse()
+    {
+        QCOMPARE(shownInUse(QStringLiteral("AirPods"), true),
+                 QStringLiteral("AirPods"));
+        QVERIFY(shownInUse(QStringLiteral("AirPods"), false).isEmpty());
+    }
 };
 
 QTEST_APPLESS_MAIN(AudioDevicePolicyTest)

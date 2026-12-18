@@ -237,6 +237,23 @@ Item {
                 // assembled by hand falls out of the source order.
                 model: threadPanel.threadModel
 
+                // Opens on the newest reply and follows new ones while the
+                // reader is at the end (or has just replied). It opened at
+                // the root and never moved, so a long thread's latest
+                // replies, the reader's own included, landed out of sight.
+                property bool followEnd: true
+                function _toEndSoon() {
+                    Qt.callLater(function() {
+                        if (threadList.followEnd) threadList.positionViewAtEnd();
+                    });
+                }
+                onModelChanged: { followEnd = true; _toEndSoon(); }
+                onCountChanged: _toEndSoon()
+                onContentHeightChanged: _toEndSoon()
+                onHeightChanged: _toEndSoon()
+                onMovementStarted: followEnd = false
+                onMovementEnded: followEnd = atYEnd
+
                 footer: Column {
                     width: ListView.view ? ListView.view.width : 0
                     topPadding: Theme.sp.s5
@@ -459,7 +476,11 @@ Item {
                                     } else if (link.indexOf("bsfchat://message/") === 0) {
                                         serverManager.openMessageLink(link);
                                     } else {
-                                        linkOpener.open(link, threadRow.formattedBody);
+                                        // The markup on screen (see MessageBubble).
+                                        linkOpener.open(link,
+                                            threadRow.spoilersRevealed
+                                            && threadRow.revealedBody !== ""
+                                            ? threadRow.revealedBody : threadRow.formattedBody);
                                     }
                                 }
                                 MouseArea {
@@ -652,8 +673,14 @@ Item {
             Accessible.name: text
             visible: !!(threadPanel._menuRow && threadPanel._menuRow.editable)
             height: visible ? implicitHeight : 0
-            onTriggered: threadPanel.beginEditing(threadPanel._menuRow.eventId,
-                                                  threadPanel._menuRow.body)
+            onTriggered: {
+                // Spoilers come back as ||…|| so saving keeps them hidden.
+                var s = serverManager.activeServer;
+                var editable = (s && s.messageModel)
+                    ? s.messageModel.editableBody(threadPanel._menuRow.eventId) : "";
+                threadPanel.beginEditing(threadPanel._menuRow.eventId,
+                                         editable !== "" ? editable : threadPanel._menuRow.body);
+            }
         }
         MenuItem {
             text: qsTr("Delete")
@@ -680,11 +707,16 @@ Item {
     function _richPayload(text) {
         var s = serverManager.activeServer;
         var mm = s ? s.memberListModel : null;
-        var esc = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-        var html = esc;
+        // The same renderer as the main composer and as a received message
+        // (ServerConnection.composerHtml); "" when nothing needs formatting.
+        var md = (s && s.composerHtml) ? s.composerHtml(text) : "";
+        var html = md !== "" ? md
+                             : text.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                                   .replace(/>/g, "&gt;").replace(/\n/g, "<br>");
         var uids = [];
+        // In markup a token can also follow a tag (a <br>, a <b>).
         function reFor(tok) {
-            return new RegExp("(^|\\s)" + tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+            return new RegExp("(^|\\s|>)" + tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
                               + "(?![A-Za-z0-9_-])", "g");
         }
         if (mm && text.indexOf("@") >= 0) {
@@ -708,14 +740,8 @@ Item {
             }
         }
         if (/(^|\s)@room(?![A-Za-z0-9_])/.test(text)) uids.push("@room");
-        if (uids.length === 0) return { html: "", uids: [] };
-        // With a formatted_body the receiver renders it, not the body's
-        // markdown, so the main composer's markdown-lite goes in too.
-        html = html.replace(/```([\s\S]*?)```/g, "<pre><code>$1</code></pre>")
-                   .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-                   .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
-                   .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<i>$2</i>");
-        return { html: html.replace(/\n/g, "<br>"), uids: uids };
+        if (uids.length === 0 && md === "") return { html: "", uids: [] };
+        return { html: html, uids: uids };
     }
 
     function _send() {
@@ -753,5 +779,8 @@ Item {
         }
         s.sendThreadReply(rootEventId, body, rich.html, rich.uids);
         composerField.text = "";
+        // Your own reply is the one thing you certainly want to see land.
+        threadList.followEnd = true;
+        threadList._toEndSoon();
     }
 }

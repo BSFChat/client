@@ -386,6 +386,50 @@ private slots:
                  "read marker written from Date.now() — it is compared against "
                  "origin_server_ts and must be in the server's clock");
     }
+
+    // ── what a /sync batch does to the badge ──────────────────────
+
+    // Being the open room on SOME connection is not being read: a server in
+    // the background, an app behind other windows, or a user scrolled up
+    // takes the server's count like any other room.
+    void notViewingTakesTheServersCount()
+    {
+        using A = bsfchat::client::SyncUnreadUpdate::Action;
+        const auto u = bsfchat::client::syncUnreadUpdate(false, false, 4);
+        QCOMPARE(u.action, A::Set);
+        QCOMPARE(u.value, 4);
+        QCOMPARE(bsfchat::client::syncUnreadUpdate(true, false, 4).action, A::MarkRead);
+        // The view marked this batch read as it landed: the count predates it.
+        const auto local = bsfchat::client::syncUnreadUpdate(false, true, 4);
+        QCOMPARE(local.action, A::Set);
+        QCOMPARE(local.value, 0);
+    }
+
+    // A room in the batch only for its typing list carries no count. That is
+    // "unchanged", not zero — value_or(0) wiped the badge every time somebody
+    // typed in a channel with unread messages.
+    void aBatchWithoutACountKeepsTheBadge()
+    {
+        using A = bsfchat::client::SyncUnreadUpdate::Action;
+        QCOMPARE(bsfchat::client::syncUnreadUpdate(false, false, std::nullopt).action,
+                 A::Keep);
+    }
+
+    // The sync path must ask the one predicate, not "is this the active room".
+    void theSyncPathAsksWhetherTheRoomIsViewed()
+    {
+        const QString conn = withoutComments(
+            readAll(QStringLiteral(BSFCHAT_SRC_DIR "/net/ServerConnection.cpp")));
+        QVERIFY(conn.contains(QStringLiteral("syncUnreadUpdate(")));
+        QVERIFY(!conn.contains(QStringLiteral("unread_count.value_or(0)")));
+        const QRegularExpression fn(
+            QStringLiteral(R"(bool ServerConnection::isViewingRoom\(.*?\n\})"),
+            QRegularExpression::DotMatchesEverythingOption);
+        const auto m = fn.match(conn);
+        QVERIFY2(m.hasMatch(), "ServerConnection::isViewingRoom is gone");
+        for (const char* gate : {"m_foregroundServer", "m_timelineAtBottom", "ApplicationActive"})
+            QVERIFY2(m.captured(0).contains(QLatin1String(gate)), gate);
+    }
 };
 
 QTEST_APPLESS_MAIN(TestReadState)

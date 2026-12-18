@@ -938,6 +938,76 @@ target_link_libraries(test_identity_provider_url PRIVATE
 )
 add_test(NAME test_identity_provider_url COMMAND test_identity_provider_url)
 
+# Whole-document admin writes (server roles, channel overrides, server info,
+# screen-share caps): applied locally at once so a second quick edit builds on
+# the first, synced copies held back while a write is in flight, the newest
+# server copy restored on refusal, latest-wins across rooms. Drives the real
+# ServerConnection with hand-emitted MatrixClient replies; same source list as
+# test_identity_provider_url above.
+qt_add_executable(test_admin_writes
+    test_admin_writes.cpp
+    ${CMAKE_SOURCE_DIR}/src/net/ServerConnection.cpp
+    ${CMAKE_SOURCE_DIR}/src/net/ServerConnectionRoomRemoval.cpp
+    # ServerConnection gained a BotAdminModel* Q_PROPERTY when feat/bots merged,
+    # a SelfRoleModel* with the self-role picker, a ChannelInviteModel* with
+    # "add a member to a channel", and a BlockedUsersModel* with blocking.
+    # AUTOMOC instantiates each pointer meta-type, which needs the complete
+    # type, so every target that compiles ServerConnection.cpp has to carry all
+    # four even though these tests use none of them. Expect to add a line here
+    # whenever a view-model is hung off ServerConnection — the failure is a
+    # static_assert about is_complete<> in qmetatype.h and names the model,
+    # which is the only clue it gives.
+    ${CMAKE_SOURCE_DIR}/src/model/BotAdminModel.cpp
+    ${CMAKE_SOURCE_DIR}/src/model/SelfRoleModel.cpp
+    ${CMAKE_SOURCE_DIR}/src/model/ChannelInviteModel.cpp
+    ${CMAKE_SOURCE_DIR}/src/model/BlockedUsersModel.cpp
+    ${CMAKE_SOURCE_DIR}/src/net/MatrixClient.cpp
+    ${CMAKE_SOURCE_DIR}/src/util/TimelineTrace.cpp
+    ${CMAKE_SOURCE_DIR}/src/net/MediaTicketCache.cpp
+    ${CMAKE_SOURCE_DIR}/src/net/LinkPreviewCache.cpp
+    ${CMAKE_SOURCE_DIR}/src/net/SyncLoop.cpp
+    ${CMAKE_SOURCE_DIR}/src/net/SyncBackoff.cpp
+    ${CMAKE_SOURCE_DIR}/src/net/VoiceSession.cpp
+    ${CMAKE_SOURCE_DIR}/src/net/AuthError.cpp
+    ${CMAKE_SOURCE_DIR}/src/identity/IdentityClient.cpp
+    ${CMAKE_SOURCE_DIR}/src/util/ExternalBrowser.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/Settings.cpp
+    ${CMAKE_SOURCE_DIR}/src/net/PushRegistrar.cpp
+    # Settings keeps access tokens out of the settings file through these.
+    ${CMAKE_SOURCE_DIR}/src/core/ServerSecrets.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/SecretStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/AppProfile.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/AudioDeviceStatus.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/AudioGainSettings.cpp
+    # ServerConnection::openMediaExternally downloads with an Authorization
+    # header and opens the local copy, so the downloader comes with it.
+    ${CMAKE_SOURCE_DIR}/src/core/MediaDownloader.cpp
+    ${CMAKE_SOURCE_DIR}/src/model/RoomListModel.cpp
+    ${CMAKE_SOURCE_DIR}/src/model/MessageModel.cpp
+    ${CMAKE_SOURCE_DIR}/src/util/HtmlSanitizer.cpp
+    ${CMAKE_SOURCE_DIR}/src/model/ThreadFilterModel.cpp
+    ${CMAKE_SOURCE_DIR}/src/model/MemberListModel.cpp
+    # The mesh-vs-SFU choice is made on every join regardless of whether
+    # a transport was compiled in, so it is not voice-gated here either.
+    ${CMAKE_SOURCE_DIR}/src/voice/VoiceTransportSelector.cpp
+    ${CMAKE_SOURCE_DIR}/src/store/LocalCache.cpp
+    ${CMAKE_SOURCE_DIR}/src/util/FileLogger.cpp
+    ${CMAKE_SOURCE_DIR}/src/util/MarkdownParser.cpp
+    ${CMAKE_SOURCE_DIR}/src/util/MentionRenderer.cpp
+    ${CMAKE_SOURCE_DIR}/src/util/PermissionMath.cpp
+    ${CMAKE_SOURCE_DIR}/src/util/SearchParser.cpp
+)
+target_include_directories(test_admin_writes PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_admin_writes PRIVATE
+    bsfchat_protocol
+    # Gui is for IdentityClient's QDesktopServices::openUrl and Multimedia
+    # for the audio-device names Settings stores; nothing here opens either.
+    # The test is QTEST_GUILESS_MAIN — no QGuiApplication, no window system.
+    Qt6::Core Qt6::Gui Qt6::Multimedia Qt6::Network Qt6::Sql Qt6::Test
+    nlohmann_json::nlohmann_json
+)
+add_test(NAME test_admin_writes COMMAND test_admin_writes)
+
 # What each user-visible error surface is allowed to say once the homeserver
 # has stopped accepting our token (the 2026-09-19 purge). Drives the real
 # ServerConnection: no window, no server — MatrixClient's reply signals are
@@ -1074,6 +1144,13 @@ target_compile_definitions(test_read_state PRIVATE
     BSFCHAT_SRC_DIR="${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(test_read_state PRIVATE Qt6::Core Qt6::Test)
 add_test(NAME test_read_state COMMAND test_read_state)
+
+# Typing indicators expire on the client too: servers before the empty-list
+# fix never told anyone a user had stopped. Header-only (src/util/TypingExpiry.h).
+qt_add_executable(test_typing_expiry test_typing_expiry.cpp)
+target_include_directories(test_typing_expiry PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_typing_expiry PRIVATE Qt6::Core Qt6::Test)
+add_test(NAME test_typing_expiry COMMAND test_typing_expiry)
 
 # Add-server URL resolution: normalisation, Matrix .well-known discovery,
 # and the honest login-flow outcome that replaced "any error means

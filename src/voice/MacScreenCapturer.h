@@ -54,6 +54,11 @@ public:
     // the SCContentFilter and auto-starts capture using it. Same native
     // UI Zoom / Discord / Teams use. Never asks for a TCC grant.
     void showPicker();
+    // Forget a picker still open from showPicker(): whatever it returns
+    // later is ignored. stop() deliberately leaves a pending picker alone
+    // (a re-pick must survive the old window closing); the call ending
+    // must not.
+    void cancelPicker();
 
     // Update the capture rate. Safe to call while running — the live
     // stream's minimumFrameInterval is updated in place. Also used by

@@ -316,6 +316,10 @@ signals:
     // again — false. Edges only. Drives "Your microphone isn't sending
     // audio" in the UI (V2-5).
     void captureStalledChanged(bool stalled);
+    // An output device is chosen but its stream is not open (the open
+    // failed, and so has every retry since) — true; open again — false.
+    // Edges only.
+    void playbackFailedChanged(bool failed);
 
 private:
     // Pulls everything the backend has captured and encodes whole
@@ -367,10 +371,16 @@ private:
     // keep running when everything else has stopped working.
     void checkBackendHealth();
     // Qt backend: reopen whichever direction has stopped or stalled, at
-    // most once per kQtReopenIntervalMs per direction.
+    // most once per ReopenGate interval per direction.
     void checkQtDirections();
     // Edge detector behind captureStalledChanged.
     void checkCaptureStall();
+    // Edge detector behind playbackFailedChanged; also keeps the
+    // published "In use" captions in step with what is really open.
+    void checkPlayback();
+    // Emits deviceInUseChanged for any direction whose shown description
+    // (empty unless open) changed.
+    void publishInUse();
     // A VPIO unit failed to start. Swap in the Qt backend for the rest
     // of the process and reopen whatever was open. Returns true if the
     // swap happened (so the caller can retry its open), false if we were
@@ -514,10 +524,13 @@ private:
     // Health bookkeeping (audio thread). Monotonic ms from m_healthClock.
     QElapsedTimer m_healthClock;
     qint64 m_lastCaptureDataMs = 0;
-    qint64 m_lastInputReopenMs = -1'000'000;
-    qint64 m_lastOutputReopenMs = -1'000'000;
+    bsfchat::voice::ReopenGate m_inputReopen;
+    bsfchat::voice::ReopenGate m_outputReopen;
     qint64 m_lastStallCheckMs = 0;
     bool m_captureStalled = false;
-    static constexpr qint64 kQtReopenIntervalMs = 3000;
+    bool m_playbackFailed = false;
+    // Last description published per direction (see publishInUse()).
+    QString m_inputShownDesc;
+    QString m_outputShownDesc;
     static constexpr qint64 kCaptureStallMs = 3000;
 };

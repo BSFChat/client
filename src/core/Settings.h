@@ -181,6 +181,8 @@ public:
     // secure store: every server needs signing in again next launch).
     bool credentialsPersist() const { return m_secrets.persistent(); }
     void addServer(const ServerEntry& entry);
+    // At `index` (clamped); later rows move down one.
+    void insertServer(int index, const ServerEntry& entry);
     void removeServer(int index);
     void updateServer(int index, const ServerEntry& entry);
 

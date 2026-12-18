@@ -358,8 +358,12 @@ void CameraController::setServerManager(ServerManager* mgr)
             this, &CameraController::rewireVoiceLeaveWatch);
     connect(mgr, &ServerManager::serverAdded,
             this, &CameraController::rewireVoiceLeaveWatch);
-    connect(mgr, &ServerManager::serverRemoved,
-            this, &CameraController::rewireVoiceLeaveWatch);
+    connect(mgr, &ServerManager::serverRemoved, this, [this]() {
+        rewireVoiceLeaveWatch();
+        // The removed connection may have been the one in the call, and
+        // nothing watches it any more.
+        if (!m_servers->callServer()) endForCall();
+    });
     rewireVoiceLeaveWatch();
 }
 
@@ -384,11 +388,25 @@ void CameraController::rewireVoiceLeaveWatch()
             // running, stop it — otherwise it would silently
             // re-broadcast to whatever voice channel is joined next.
             // Camera state shouldn't outlive the call.
-            if (m_active && !m_servers->voiceServer()) {
-                stop();
-            }
+            //
+            // NOT conditional on m_active: a start still waiting (system
+            // picker, permission prompt, first frame) is not active yet,
+            // and would come up with no call and go out to the next one.
+            if (!m_servers->voiceServer()) endForCall();
+        }));
+        // A start made while still joining belongs to a call that may
+        // never happen; activeVoiceRoomId does not move when it fails.
+        m_voiceRoomConns.append(
+            connect(sc, &ServerConnection::voiceConnectingChanged,
+                    this, [this]() {
+            if (!m_servers->callServer()) endForCall();
         }));
     }
+}
+
+void CameraController::endForCall()
+{
+    stop();
 }
 
 void CameraController::start() { startForCamera(-1); }
@@ -409,6 +427,12 @@ void CameraController::onPermissionAnswered(bool granted, int index)
 
 void CameraController::startForCamera(int index)
 {
+    // The camera belongs to a call. Also the re-entry after a permission
+    // answer, which can land after the call has ended.
+    if (m_servers && !m_servers->callServer()) {
+        qInfo("[camera] not in a call — not starting");
+        return;
+    }
     // "Hide my IP while sharing", checked BEFORE anything starts. A share that
     // began and then found there was no relay would be a share that silently
     // did not hide the address it promised to hide — the one outcome this
@@ -473,7 +497,8 @@ void CameraController::startForCamera(int index)
     m_loggedFrameGeometry = false;
 
 #ifdef Q_OS_MACOS
-    m_mac->start(index);
+    m_mac->start(index, m_settings ? m_settings->cameraMaxWidth()
+                                   : kRtpMaxLongEdge);
     m_cameraDescription = m_mac->currentDescription();
     emit cameraDescriptionChanged();
     m_throttle->start();
@@ -524,7 +549,8 @@ void CameraController::stop()
     // Null until the first start — stopping a camera that was never
     // built is a no-op, not a crash.
     // QCamera::activeChanged routes the flip through setActiveState().
-    if (m_camera && m_camera->isActive()) m_camera->stop();
+    // Not gated on isActive(): a camera still opening is not active yet.
+    if (m_camera) m_camera->stop();
 #endif
 }
 
@@ -565,6 +591,20 @@ bool CameraController::canHideIpWhileSharing() const
     // check that actually matters runs at start, against a live engine.
     auto* voice = currentVoice();
     return !voice || voice->canHideIpAddress();
+}
+
+void CameraController::setHideIpForShare(bool hideIp)
+{
+    if (m_hideIpForShare == hideIp) return;
+    if (hideIp && m_active && !canHideIpWhileSharing()) {
+        failWith(voice::relayRefusalMessage(voice::RelaySource::ShareOption));
+        return;
+    }
+    m_hideIpForShare = hideIp;
+    // The menu is there while the camera is running, so it has to act on
+    // the running camera. Rebuilt peers are told about the stream by the
+    // engine, which remembers what was announced.
+    if (m_active) applyShareIpPrivacy(true);
 }
 
 void CameraController::applyShareIpPrivacy(bool on)
@@ -660,8 +700,18 @@ void CameraController::pushFrameToPeers()
         m_wiredEngine = voice;
         // Engine created after the camera was switched on — replay the
         // "stream on" this session never heard (S-7).
-        if (m_active)
+        // The same goes for "hide my IP for this share", and first: turning
+        // it on rebuilds the peer connections. The check at start had no
+        // engine to ask, so a server without a relay is only found out here.
+        if (m_hideIpForShare && !voice->canHideIpAddress()) {
+            failWith(voice::relayRefusalMessage(voice::RelaySource::ShareOption));
+            stop();
+            return;
+        }
+        if (m_active) {
+            applyShareIpPrivacy(true);
             voice->announceVideoStreamState(VideoStreamId::Camera, true);
+        }
     }
 
     // RTP path (capable peers). User knobs with hardcoded fallbacks

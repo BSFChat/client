@@ -35,6 +35,12 @@ Popup {
 
 
     property int selectedSection: 0
+    // The Bans tab reads the server's own ban list, which sync does not
+    // deliver; ask for it whenever the tab comes into view.
+    onSelectedSectionChanged: {
+        if (sections[selectedSection] === "Bans" && serverManager.activeServer)
+            serverManager.activeServer.refreshServerBans();
+    }
     // One list, read by the desktop nav rail and by the phone's
     // section dropdown. Two copies is how a section gets added to
     // one and not the other.
@@ -199,7 +205,11 @@ Popup {
     // Theme.accent would persist one user's local accent as a shared value.
     // They are named here only so the hex stops being a magic number repeated
     // at the two places a role's colour can come into being.
-    readonly property color defaultRoleColor: "#36d6c7"   // Designer cyan
+    // A plain string, not a `color`: the role list is written through
+    // updateServerRoles(QJsonArray), and a QML color converts to a JSON
+    // OBJECT there, which the server refuses ("color must be a string") —
+    // so Add role always failed.
+    readonly property string defaultRoleColor: "#36d6c7"   // Designer cyan
     // Swatches offered in the role editor: the four Designer accents first,
     // then a wider gamut of classic chat role colours.
     readonly property var roleColorSwatches: [
@@ -356,9 +366,21 @@ Popup {
         interval: 5000
         onTriggered: serverSettingsPopup._toastMessage = ""
     }
+    // While this popup is open its banner is the error surface; main.qml's
+    // global toast stands down so one failure is not reported twice.
+    // Channel Settings opened from the Channels tab sits on top of this
+    // popup and hides the banner, so main.qml's toast reports then instead.
+    readonly property var _window: contentItem ? contentItem.Window.window : null
+    onVisibleChanged: {
+        if (_window && _window.serverSettingsShowsWriteErrors !== undefined)
+            _window.serverSettingsShowsWriteErrors = visible;
+    }
     Connections {
         target: serverManager.activeServer
         function onStateWriteFailed(kind, status, error) {
+            if (!serverSettingsPopup.visible) return;
+            if (serverSettingsPopup._window && serverSettingsPopup._window.channelSettingsOpen === true)
+                return;
             var prefix;
             switch (kind) {
                 case "role-assign":
@@ -375,6 +397,9 @@ Popup {
                     break;
                 case "server-roles":
                     prefix = "Couldn't save server roles";
+                    break;
+                case "screen-share":
+                    prefix = "Couldn't save the screen-share caps";
                     break;
                 default:
                     prefix = "Save failed";
@@ -1041,7 +1066,11 @@ Popup {
                     // verbatim. Edits are batched into a single
                     // setScreenSharePolicy() call on commit so we
                     // emit one room-state event per change.
-                    component PolicyRow: RowLayout {
+                    // A grid so a phone can stack it: 130 + 220 + 80 + the
+                    // switch is ~470 pt, wider than a phone pane. On a phone
+                    // the label takes its own line and the slider shrinks to
+                    // what is left beside the value and the switch.
+                    component PolicyRow: GridLayout {
                         id: pr
                         property string label: ""
                         property int minVal: 0
@@ -1052,9 +1081,13 @@ Popup {
                         property bool editable: false
                         signal commit(int v)
 
-                        spacing: Theme.sp.s3
+                        Layout.fillWidth: Theme.isMobile
+                        columns: Theme.isMobile ? 3 : 4
+                        columnSpacing: Theme.sp.s3
+                        rowSpacing: Theme.sp.s2
                         Text {
-                            Layout.preferredWidth: 130
+                            Layout.preferredWidth: Theme.isMobile ? -1 : 130
+                            Layout.columnSpan: Theme.isMobile ? 3 : 1
                             textFormat: Text.PlainText
                             text: pr.label
                             color: Theme.fg1
@@ -1062,7 +1095,10 @@ Popup {
                             font.pixelSize: Theme.fontSize.sm
                         }
                         ThemedSlider {
+                            id: prSlider
                             implicitWidth: 220
+                            Layout.fillWidth: Theme.isMobile
+                            Layout.minimumWidth: 80
                             from: pr.minVal; to: pr.maxVal; stepSize: pr.stepVal
                             // The label is a separate Text in the left column,
                             // so the slider has nothing of its own to say.
@@ -1072,12 +1108,24 @@ Popup {
                                 : qsTr("Capped at %1%2").arg(pr.value).arg(pr.suffix)
                             enabled: pr.value >= 0 && pr.editable
                             value: pr.value < 0 ? pr.minVal : pr.value
-                            onMoved: pr.commit(Math.round(value))
+                            // One write per gesture, not one per step: a drag
+                            // used to PUT a state event for every value it
+                            // crossed. A drag commits on release; arrow keys
+                            // and screen-reader steps (moved() without a
+                            // press) still commit straight away.
+                            onMoved: if (!pressed) pr.commit(Math.round(value))
+                            onPressedChanged: {
+                                if (!pressed && enabled && Math.round(value) !== pr.value)
+                                    pr.commit(Math.round(value));
+                            }
                         }
                         Text {
                             Layout.preferredWidth: 80
                             textFormat: Text.PlainText
-                            text: pr.value < 0 ? "no cap" : pr.value + pr.suffix
+                            // While dragging, show where the handle is; the
+                            // stored cap only changes on release.
+                            text: pr.value < 0 ? "no cap"
+                                : (prSlider.pressed ? Math.round(prSlider.value) : pr.value) + pr.suffix
                             font.family: Theme.fontMono
                             font.pixelSize: Theme.fontSize.sm
                             color: pr.value < 0 ? Theme.fg3 : Theme.fg0
@@ -1099,6 +1147,9 @@ Popup {
                             onToggled: {
                                 if (checked) pr.commit(pr.maxVal);
                                 else         pr.commit(-1);
+                                // Follow the stored cap again, so a refused
+                                // write that is rolled back flips this back.
+                                checked = Qt.binding(function() { return pr.value >= 0; });
                             }
                         }
                     }
@@ -1112,12 +1163,16 @@ Popup {
                     // ServerConnection::myPermissions treats an empty room id
                     // as exactly that question — evaluated without channel
                     // overrides, matching what the server does.
+                    //
+                    // Always at server scope: the server checks MANAGE_CHANNELS
+                    // with no channel overrides for this write, so asking about
+                    // the active channel offered the editor to anyone with a
+                    // per-channel grant — and the server then refused them.
                     readonly property bool policyEditorEnabled: {
                         var s = serverManager.activeServer;
                         if (!s) return false;
                         if (s.permissionsGeneration < 0) return false;
-                        if (!s.activeRoomId) return s.canManageChannel("");
-                        return s.canManageChannel(s.activeRoomId);
+                        return s.canManageChannel("");
                     }
 
                     // D-M2. The rows used to write `value` imperatively in
@@ -1183,9 +1238,10 @@ Popup {
                         onCommit: (v) => overviewPane._commitPolicy("bitrate", v)
                     }
                     RowLayout {
+                        Layout.fillWidth: true
                         spacing: Theme.sp.s3
                         Text {
-                            Layout.preferredWidth: 130
+                            Layout.preferredWidth: Theme.isMobile ? -1 : 130
                             text: "Allow lossless"
                             color: Theme.fg1
                             font.family: Theme.fontSans
@@ -1218,6 +1274,9 @@ Popup {
                             }
                         }
                         Text {
+                            // Wraps rather than running off a phone's edge.
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
                             text: "AV1 mathematically-lossless mode (very high "
                                 + "bandwidth — LAN-class links)"
                             color: Theme.fg3
@@ -1235,7 +1294,7 @@ Popup {
                     InfoBanner {
                         Layout.maximumWidth: 540
                         icon: "shield"
-                        text: "Only Manage-Server members can change these caps. "
+                        text: "Only members with Manage Channels (server-wide) can change these caps. "
                             + "Each axis caps independently — leave any of them on "
                             + "\"no cap\" to honour the user's setting on that axis. "
                             + "Effective stream params are min(user, cap)."
@@ -1827,12 +1886,9 @@ Popup {
                                             id: roleDeleteBtn
                                             visible: (roleEditCard.editRole.id || roleEditCard.editRole.name) !== "everyone"
                                                   && (roleEditCard.editRole.id || roleEditCard.editRole.name) !== "admin"
-                                            // Destructive and unconfirmed, so
-                                            // the description says so before
-                                            // the user activates it.
                                             Accessible.role: Accessible.Button
                                             Accessible.name: qsTr("Delete role %1").arg(roleEditCard.editRole.name || "")
-                                            Accessible.description: qsTr("Deletes this role straight away and takes it off every member who holds it")
+                                            Accessible.description: qsTr("Asks for confirmation, then deletes this role and takes it off every member who holds it")
                                             Accessible.onPressAction: roleDeleteBtn.clicked()
                                             contentItem: Text {
                                                 text: "Delete role"
@@ -1852,18 +1908,14 @@ Popup {
                                                 implicitWidth: 120
                                                 Behavior on color { ColorAnimation { duration: Theme.motion.fastMs } }
                                             }
+                                            // Was immediate: one misclick took
+                                            // the role off every member.
                                             onClicked: {
-                                                if (!serverManager.activeServer) return;
-                                                var existing = serverManager.activeServer.serverRoles;
-                                                var out = [];
-                                                var myId = roleEditCard.editRole.id || roleEditCard.editRole.name;
-                                                for (var j = 0; j < existing.length; j++) {
-                                                    var r = existing[j];
-                                                    var rid = r.id || r.name;
-                                                    if (rid !== myId) out.push(r);
-                                                }
-                                                serverManager.activeServer.updateServerRoles(out);
-                                                serverSettingsPopup.endRoleEdit();
+                                                deleteRoleConfirm.payload =
+                                                    roleEditCard.editRole.id || roleEditCard.editRole.name;
+                                                deleteRoleConfirm.title =
+                                                    qsTr("Delete the role \u201c%1\u201d?").arg(roleEditCard.editRole.name || "");
+                                                deleteRoleConfirm.open();
                                             }
                                         }
 
@@ -3111,6 +3163,23 @@ Popup {
         contentItem.forceActiveFocus();
     }
 
+    ConfirmDialog {
+        id: deleteRoleConfirm
+        message: qsTr("Every member who holds it loses it. This cannot be undone.")
+        confirmText: qsTr("Delete role")
+        onConfirmed: function(roleId) {
+            if (!serverManager.activeServer || !roleId) return;
+            var existing = serverManager.activeServer.serverRoles;
+            var out = [];
+            for (var j = 0; j < existing.length; j++) {
+                var r = existing[j];
+                if ((r.id || r.name) !== roleId) out.push(r);
+            }
+            serverManager.activeServer.updateServerRoles(out);
+            if (serverSettingsPopup.editingRoleId === roleId) serverSettingsPopup.endRoleEdit();
+        }
+    }
+
     // Shared confirm dialog for kick / ban / unban. Reuses the delete-channel
     // popup vocabulary — bg1 + r3 + line, danger-tinted icon tile for
     // destructive actions, ghost Cancel + filled primary action.
@@ -3120,7 +3189,8 @@ Popup {
         onOpened: cancelModBtn.forceActiveFocus()
         parent: Overlay.overlay
         anchors.centerIn: Overlay.overlay
-        width: 420
+        // Clamped: a bare 420 overflows a phone (as ConfirmDialog does).
+        width: Math.min(420, (Overlay.overlay ? Overlay.overlay.width : 420) - 32)
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         padding: Theme.sp.s7

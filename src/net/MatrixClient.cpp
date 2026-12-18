@@ -146,6 +146,12 @@ void MatrixClient::watchForTokenRejection(QNetworkReply* reply)
         const int status =
             reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (status != 401) return;
+        // A late answer for a token that has since been replaced (an upload
+        // started before a re-login) says nothing about the session now in
+        // use, and expiring it would sign the user out of a fresh session.
+        if (reply->request().rawHeader("Authorization")
+            != ("Bearer " + m_accessToken).toUtf8())
+            return;
         // peek(), not readAll(): this slot is connected first and therefore
         // runs first, and draining the buffer here would hand every existing
         // call site an empty body. Matrix error objects are a few hundred
@@ -590,17 +596,23 @@ static QString mediaFailureText(const QNetworkReply* reply, const QByteArray& da
 // mentions. Only what cannot be sent at all is refused, and it is refused with
 // the reason in the failed row rather than dropped.
 QString MatrixClient::putRoomMessage(const QString& roomId, const json& content,
-                                     QStringView txnPrefix)
+                                     QStringView txnPrefix, const QString& reuseTxnId)
 {
-    const QString txnId = bsfchat::client::msgcontent::nextTxnId(txnPrefix);
+    const QString txnId = reuseTxnId.isEmpty()
+        ? bsfchat::client::msgcontent::nextTxnId(txnPrefix) : reuseTxnId;
     const auto decision = bsfchat::net::msglimit::planSend(
         content, m_maxBodyBytes, m_maxFormattedBytes, m_maxUploadBytes);
+
+    // Kept until the server accepts it, so a retry can re-send exactly this
+    // content under exactly this transaction id (resendMessage).
+    m_outgoing.insert(txnId, OutgoingMessage{roomId, content});
 
     const auto reportBoth = [this, txnId](const QString& why) {
         emit sendMessageError(why);
         emit messageSendFailed(txnId, why);
     };
     const auto reportAccepted = [this, txnId](const QString& eventId) {
+        m_outgoing.remove(txnId);
         emit messageSent(eventId);
         emit messageSendAccepted(txnId, eventId);
     };
@@ -836,6 +848,23 @@ QString MatrixClient::forwardMessage(const QString& destRoomId, const QString& b
     return putRoomMessage(destRoomId, content, u"f");
 }
 
+bool MatrixClient::resendMessage(const QString& txnId)
+{
+    const auto it = m_outgoing.constFind(txnId);
+    if (it == m_outgoing.cend()) return false;
+    const OutgoingMessage msg = it.value();
+    // The SAME transaction id: if the first PUT reached the server after all
+    // (a timeout, a lost reply), the server answers with the event it already
+    // has instead of posting the message a second time.
+    putRoomMessage(msg.roomId, msg.content, {}, txnId);
+    return true;
+}
+
+void MatrixClient::forgetMessage(const QString& txnId)
+{
+    m_outgoing.remove(txnId);
+}
+
 void MatrixClient::sendRoomEvent(const QString& roomId, const QString& eventType, const QByteArray& content)
 {
     const QString txnId = bsfchat::client::msgcontent::nextTxnId(u"ev");
@@ -1007,6 +1036,18 @@ void MatrixClient::getServerLimits()
         const auto data = reply->readAll();
         if (reply->error() != QNetworkReply::NoError) return;
         const auto j = json::parse(data.toStdString(), nullptr, false);
+        if (j.is_object()) {
+            bool privateChannels = false;
+            const auto f = j.find("unstable_features");
+            if (f != j.end() && f->is_object()) {
+                const auto p = f->find("bsfchat.private_channels");
+                privateChannels = p != f->end() && p->is_boolean() && p->get<bool>();
+            }
+            if (privateChannels != m_serverCreatesPrivateChannels) {
+                m_serverCreatesPrivateChannels = privateChannels;
+                emit serverFeaturesChanged();
+            }
+        }
         if (!j.is_object() || !j.contains("bsfchat.limits")) return;
         const auto& lim = j["bsfchat.limits"];
 
@@ -1560,7 +1601,13 @@ void MatrixClient::setAvatarUrl(const QString& userId, const QString& avatarUrl)
     auto* reply = makeRequest("PUT", path, reqBody);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) return;
+        const QByteArray data = reply->readAll();
+        if (reply->error() != QNetworkReply::NoError) {
+            // Was dropped: the upload succeeded, the profile write was
+            // refused, and the user saw nothing at all.
+            emit avatarUrlUpdateFailed(bsfchat::net::replyFailureText(reply, data));
+            return;
+        }
         emit avatarUrlUpdated();
     });
 }
@@ -1586,15 +1633,30 @@ void MatrixClient::setTyping(const QString& roomId, const QString& userId,
     });
 }
 
-void MatrixClient::sendReadMarker(const QString& roomId)
+void MatrixClient::sendReadMarker(const QString& roomId, const QString& eventId,
+                                  std::function<void(bool ok, bool transient)> done)
 {
     QString path = QString::fromUtf8(bsfchat::api_path::kRoomPrefix)
                    + QUrl::toPercentEncoding(roomId) + "/read_marker";
 
+    // A named event: the server moves the marker to THAT event (never back).
     // Empty body — server marks current max position as read for this user.
-    auto* reply = makeRequest("POST", path, "{}");
-    connect(reply, &QNetworkReply::finished, this, [reply, roomId]() {
+    QByteArray body = "{}";
+    if (!eventId.isEmpty())
+        body = QByteArray::fromStdString(
+            json{{"m.fully_read", eventId.toStdString()}}.dump());
+    auto* reply = makeRequest("POST", path, body);
+    connect(reply, &QNetworkReply::finished, this, [reply, roomId, done]() {
         reply->deleteLater();
+        if (done) {
+            const int code =
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const bool ok = reply->error() == QNetworkReply::NoError;
+            const bool transient = !ok
+                && reply->error() != QNetworkReply::OperationCanceledError
+                && (code == 0 || code == 429 || code >= 500);
+            done(ok, transient);
+        }
         // The result is not acted on — the server pushes the new count via
         // sync and there is nothing useful to retry here — but it IS logged.
         // This was previously a silent fire-and-forget, which meant a read
@@ -2012,7 +2074,8 @@ void MatrixClient::createCategoryRoom(const QString& name)
 }
 
 void MatrixClient::createChannelInCategory(const QString& requestId, const QString& name,
-                                           const QString& categoryId, bool isVoice)
+                                           const QString& categoryId, bool isVoice,
+                                           bool makePrivate)
 {
     json content;
     content["name"] = name.toStdString();
@@ -2024,6 +2087,9 @@ void MatrixClient::createChannelInCategory(const QString& requestId, const QStri
     }
     if (isVoice) {
         content["voice"] = true;
+    }
+    if (makePrivate) {
+        content["bsfchat.private"] = true;
     }
     QByteArray body = QByteArray::fromStdString(content.dump());
 
@@ -2039,6 +2105,11 @@ void MatrixClient::createChannelInCategory(const QString& requestId, const QStri
             auto j = json::parse(data.toStdString());
             bsfchat::CreateRoomResponse resp;
             bsfchat::from_json(j, resp);
+            if (j.is_object()) {
+                const auto p = j.find("bsfchat.private");
+                if (p != j.end() && p->is_boolean() && p->get<bool>())
+                    emit createRoomMadePrivate(requestId);
+            }
             emit createRoomSuccess(requestId, QString::fromStdString(resp.room_id));
         } catch (const std::exception& e) {
             emit createRoomError(requestId, QString::fromStdString(e.what()));
@@ -2056,9 +2127,11 @@ void MatrixClient::moveChannel(const QString& roomId, const QString& categoryId)
     QByteArray body = QByteArray::fromStdString(content.dump());
 
     auto* reply = makeRequest("PUT", path, body);
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, roomId]() {
         reply->deleteLater();
+        const QByteArray data = reply->readAll();
         if (reply->error() != QNetworkReply::NoError) {
+            emit channelMoveFailed(roomId, bsfchat::net::replyFailureText(reply, data));
             return;
         }
         emit channelMoved();
@@ -2106,7 +2179,10 @@ void MatrixClient::setRoomState(const QString& roomId, const QString& eventType,
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, roomId, eventType, stateKey]() {
         reply->deleteLater();
-        if (reply->error() == QNetworkReply::NoError) return;
+        if (reply->error() == QNetworkReply::NoError) {
+            emit stateEventSent(roomId, eventType, stateKey);
+            return;
+        }
 
         // Decode the HTTP status + Matrix error body so the caller can show
         // a toast instead of silently swallowing a 403/500. Without this,
@@ -2257,7 +2333,8 @@ void MatrixClient::inviteUser(const QString& roomId, const QString& userId)
     });
 }
 
-void MatrixClient::kickUser(const QString& roomId, const QString& userId, const QString& reason)
+void MatrixClient::kickUser(const QString& roomId, const QString& userId, const QString& reason,
+                        const QString& requestId)
 {
     QString path = QString::fromUtf8(bsfchat::api_path::kRoomPrefix)
                    + QUrl::toPercentEncoding(roomId) + "/kick";
@@ -2265,10 +2342,11 @@ void MatrixClient::kickUser(const QString& roomId, const QString& userId, const 
     if (!reason.isEmpty()) body["reason"] = reason;
     QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
     auto* reply = makeRequest("POST", path, payload);
-    connect(reply, &QNetworkReply::finished, this, [reply]() { reply->deleteLater(); });
+    connectModerationReply(reply, requestId, roomId);
 }
 
-void MatrixClient::banUser(const QString& roomId, const QString& userId, const QString& reason)
+void MatrixClient::banUser(const QString& roomId, const QString& userId, const QString& reason,
+                        const QString& requestId)
 {
     QString path = QString::fromUtf8(bsfchat::api_path::kRoomPrefix)
                    + QUrl::toPercentEncoding(roomId) + "/ban";
@@ -2276,17 +2354,55 @@ void MatrixClient::banUser(const QString& roomId, const QString& userId, const Q
     if (!reason.isEmpty()) body["reason"] = reason;
     QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
     auto* reply = makeRequest("POST", path, payload);
-    connect(reply, &QNetworkReply::finished, this, [reply]() { reply->deleteLater(); });
+    connectModerationReply(reply, requestId, roomId);
 }
 
-void MatrixClient::unbanUser(const QString& roomId, const QString& userId)
+void MatrixClient::unbanUser(const QString& roomId, const QString& userId,
+                             const QString& requestId)
 {
     QString path = QString::fromUtf8(bsfchat::api_path::kRoomPrefix)
                    + QUrl::toPercentEncoding(roomId) + "/unban";
     QJsonObject body{{"user_id", userId}};
     QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
     auto* reply = makeRequest("POST", path, payload);
-    connect(reply, &QNetworkReply::finished, this, [reply]() { reply->deleteLater(); });
+    connectModerationReply(reply, requestId, roomId);
+}
+
+void MatrixClient::getServerBans(const QString& after)
+{
+    QString path = QString::fromUtf8(bsfchat::api_path::kServerBans)
+                   + QStringLiteral("?limit=")
+                   + QString::number(bsfchat::limits::kMaxServerBanLimit);
+    if (!after.isEmpty()) path += QStringLiteral("&after=") + QUrl::toPercentEncoding(after);
+    auto* reply = makeRequest("GET", path);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        const QByteArray data = reply->readAll();
+        if (reply->error() != QNetworkReply::NoError) {
+            emit serverBansFailed(
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(),
+                bsfchat::net::replyFailureText(reply, data));
+            return;
+        }
+        const QJsonObject o = QJsonDocument::fromJson(data).object();
+        emit serverBansPage(o.value(QStringLiteral("bans")).toArray(),
+                            o.value(QStringLiteral("next_from")).toString());
+    });
+}
+
+void MatrixClient::connectModerationReply(QNetworkReply* reply, const QString& requestId,
+                                          const QString& roomId)
+{
+    connect(reply, &QNetworkReply::finished, this, [this, reply, requestId, roomId]() {
+        reply->deleteLater();
+        const QByteArray data = reply->readAll();
+        if (reply->error() != QNetworkReply::NoError) {
+            emit moderationReplied(requestId, roomId, false,
+                                   bsfchat::net::replyFailureText(reply, data));
+            return;
+        }
+        emit moderationReplied(requestId, roomId, true, QString());
+    });
 }
 
 void MatrixClient::previewUrl(const QString& url)

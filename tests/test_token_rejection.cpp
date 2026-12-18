@@ -170,6 +170,28 @@ private slots:
         QCOMPARE(rejected.count(), 0);
     }
 
+    // A 401 that answers a request made with a token we have since replaced
+    // (a long upload outliving a re-login) is about the OLD token. Reporting
+    // it would expire the session the user just signed in to.
+    void aLateRejectionOfAReplacedTokenIsIgnored()
+    {
+        StubServer server(401, kDeadToken);
+        QVERIFY(server.listen());
+
+        MatrixClient client;
+        client.setHomeserver(server.url());
+        client.setAccessToken(QStringLiteral("old-token"));
+
+        QSignalSpy rejected(&client, &MatrixClient::accessTokenRejected);
+        QSignalSpy redactFailed(&client, &MatrixClient::redactFailed);
+        client.redactEvent(QStringLiteral("req-1"), QStringLiteral("!room:test"),
+                           QStringLiteral("$event:test"));
+        client.setAccessToken(QStringLiteral("fresh-token"));
+
+        QVERIFY(redactFailed.wait(5000));
+        QCOMPARE(rejected.count(), 0);
+    }
+
     // A 401 from an endpoint we called WITHOUT a bearer token is the server
     // refusing a credential we offered in the body — a wrong password, a
     // spent OIDC id_token. Treating it as a revoked session would make a

@@ -208,7 +208,9 @@ bool AudioWorker::startDevices() {
     m_lastCaptureDataMs = 0;          // "now" on the health clock
     m_lastStallCheckMs = 0;
     m_captureStalled = false;
-    m_lastInputReopenMs = m_lastOutputReopenMs = -1'000'000;
+    m_playbackFailed = false;
+    m_inputReopen.reset();
+    m_outputReopen.reset();
     qInfo("[voice] audio pipeline running on thread %p",
           static_cast<void*>(QThread::currentThread()));
     return true;
@@ -701,6 +703,7 @@ void AudioWorker::pumpPlayback() {
     // when that happens, so it is where we notice. One bool per 10 ms.
     checkBackendHealth();
     checkCaptureStall();
+    checkPlayback();
 
     // A polled backend has no readyRead to hang capture off — a
     // CoreAudio input callback cannot call into a QObject — so the pump
@@ -851,10 +854,27 @@ void AudioWorker::setInUse(Direction dir, const QString& id,
     const bool input = (dir == Direction::Input);
     QString& inUseId = input ? m_inputInUseId : m_outputInUseId;
     QString& inUseDesc = input ? m_inputInUseDesc : m_outputInUseDesc;
-    if (inUseId == id && inUseDesc == description) return;
     inUseId = id;
     inUseDesc = description;
-    emit deviceInUseChanged(input, description);
+    publishInUse();
+}
+
+void AudioWorker::publishInUse() {
+    // `m_*InUseId` is the device this direction SHOULD be on, which is
+    // what the retry in checkQtDirections() reopens. What the settings
+    // dialog shows is narrower: only a direction that actually opened.
+    // A device whose open failed used to read "In use" for the rest of
+    // the call while nothing played or captured.
+    for (const bool input : {true, false}) {
+        const bool open = m_backend
+            && (input ? m_backend->captureOpen() : m_backend->renderOpen());
+        const QString shown = bsfchat::voice::shownInUse(
+            input ? m_inputInUseDesc : m_outputInUseDesc, open);
+        QString& last = input ? m_inputShownDesc : m_outputShownDesc;
+        if (shown == last) continue;
+        last = shown;
+        emit deviceInUseChanged(input, shown);
+    }
 }
 
 const QAudioDevice* AudioWorker::plannedDevice(Direction dir) const {
@@ -1103,22 +1123,20 @@ void AudioWorker::checkBackendHealth() {
 
 void AudioWorker::checkQtDirections() {
     const qint64 now = m_healthClock.elapsed();
-    if (!m_inputInUseId.isEmpty() && m_backend->captureOpen()
-        && !m_backend->captureHealthy()
-        && now - m_lastInputReopenMs >= kQtReopenIntervalMs) {
-        m_lastInputReopenMs = now;
-        qWarning("[voice] capture stream stopped or stalled — reopening %s",
+    if (m_inputReopen.due(!m_inputInUseId.isEmpty(), m_backend->captureOpen(),
+                          m_backend->captureHealthy(), now)) {
+        qWarning("[voice] capture stream stopped, stalled or never opened — "
+                 "reopening %s",
                  qPrintable(m_inputInUseDesc));
         if (const QAudioDevice* d = snapshotDevice(Direction::Input, m_inputInUseId)) {
             closeSource();
             openSource(*d);
         }
     }
-    if (!m_outputInUseId.isEmpty() && m_backend->renderOpen()
-        && !m_backend->renderHealthy()
-        && now - m_lastOutputReopenMs >= kQtReopenIntervalMs) {
-        m_lastOutputReopenMs = now;
-        qWarning("[voice] playback stream stopped or stalled — reopening %s",
+    if (m_outputReopen.due(!m_outputInUseId.isEmpty(), m_backend->renderOpen(),
+                           m_backend->renderHealthy(), now)) {
+        qWarning("[voice] playback stream stopped, stalled or never opened — "
+                 "reopening %s",
                  qPrintable(m_outputInUseDesc));
         if (const QAudioDevice* d = snapshotDevice(Direction::Output, m_outputInUseId)) {
             closeSink();
@@ -1132,9 +1150,11 @@ void AudioWorker::checkCaptureStall() {
     const qint64 now = m_healthClock.elapsed();
     if (now - m_lastStallCheckMs < 500) return;
     m_lastStallCheckMs = now;
-    if (!devicesOpen()) {
+    if (!devicesOpen() && m_inputInUseId.isEmpty() && m_outputInUseId.isEmpty()) {
         // Suspended (platform interruption): that has its own banner, and
-        // the clock restarts when the devices come back.
+        // the clock restarts when the devices come back. Both ids are
+        // cleared then; a device that merely failed to open keeps its id
+        // and must be reported.
         m_lastCaptureDataMs = now;
         return;
     }
@@ -1147,6 +1167,21 @@ void AudioWorker::checkCaptureStall() {
     qWarning("[voice] microphone %s", stalled ? "is delivering no audio"
                                               : "is delivering audio again");
     emit captureStalledChanged(stalled);
+}
+
+void AudioWorker::checkPlayback() {
+    if (!m_started || !m_backend) return;
+    // Every pump, but it is two bool reads and, at most, a string compare.
+    publishInUse();
+    // Wanted and not open: the open failed and so far so has every retry.
+    // Nothing plays, and unlike the microphone nothing else would say so.
+    // A suspension clears the id, so it does not count.
+    const bool failed = !m_outputInUseId.isEmpty() && !m_backend->renderOpen();
+    if (failed == m_playbackFailed) return;
+    m_playbackFailed = failed;
+    qWarning("[voice] playback %s", failed ? "could not be opened — nothing plays"
+                                           : "is open again");
+    emit playbackFailedChanged(failed);
 }
 
 // ---------------------------------------------------------------------

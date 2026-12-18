@@ -507,6 +507,15 @@ void RoomListModel::updateSortOrder(const QString& roomId, int order)
     emit dataChanged(index(idx), index(idx), {SortOrderRole});
 }
 
+// The channel order within a category: sortOrder, then the order the rooms
+// were added to this model. Used with std::stable_sort, which keeps equal
+// sortOrders (the common case) in that order on every rebuild; std::sort is
+// not stable and past 16 items reshuffled them.
+bool RoomListModel::channelSortsBefore(int a, int b) const
+{
+    return m_rooms[a].sortOrder < m_rooms[b].sortOrder;
+}
+
 QVariantList RoomListModel::getCategoriesWithChannels() const
 {
     // Collect categories
@@ -532,11 +541,15 @@ QVariantList RoomListModel::getCategoriesWithChannels() const
         }
     }
 
-    // Sort categories by sortOrder
-    std::sort(categories.begin(), categories.end(),
-              [](const CategoryInfo& a, const CategoryInfo& b) {
-                  return a.sortOrder < b.sortOrder;
-              });
+    // Sort categories by sortOrder. Stable: equal orders are common (every
+    // channel created without an explicit position shares one), and
+    // std::sort past 16 items put equal entries in a different order on
+    // every rebuild, so the sidebar reshuffled whenever an unread count
+    // changed. Equal entries keep the order they were collected in.
+    std::stable_sort(categories.begin(), categories.end(),
+                     [](const CategoryInfo& a, const CategoryInfo& b) {
+                         return a.sortOrder < b.sortOrder;
+                     });
 
     // Assign channels to categories
     bool hasUncategorized = false;
@@ -593,10 +606,8 @@ QVariantList RoomListModel::getCategoriesWithChannels() const
             catMap[QStringLiteral("sortOrder")] = -1;
 
             QVariantList channels;
-            std::sort(indices.begin(), indices.end(),
-                      [this](int a, int b) {
-                          return m_rooms[a].sortOrder < m_rooms[b].sortOrder;
-                      });
+            std::stable_sort(indices.begin(), indices.end(),
+                             [this](int a, int b) { return channelSortsBefore(a, b); });
             for (int idx : indices) channels.append(roomToMap(idx));
             catMap[QStringLiteral("channels")] = channels;
             result.append(catMap);
@@ -612,10 +623,8 @@ QVariantList RoomListModel::getCategoriesWithChannels() const
 
         QVariantList channels;
         auto indices = categoryChannels.value(cat.categoryId);
-        std::sort(indices.begin(), indices.end(),
-                  [this](int a, int b) {
-                      return m_rooms[a].sortOrder < m_rooms[b].sortOrder;
-                  });
+        std::stable_sort(indices.begin(), indices.end(),
+                         [this](int a, int b) { return channelSortsBefore(a, b); });
         for (int idx : indices) channels.append(roomToMap(idx));
         catMap[QStringLiteral("channels")] = channels;
         result.append(catMap);

@@ -173,6 +173,16 @@ bool VoiceEngine::start(const QString& roomId, const QJsonArray& members, const 
             this, &VoiceEngine::peerLevelChanged);
     connect(m_audioEngine, &AudioEngine::captureStalledChanged,
             this, &VoiceEngine::micCaptureStalled);
+    // The playback side of the same: a speaker or headset that would not
+    // open was silent and said nothing (the retry keeps trying meanwhile).
+    connect(m_audioEngine, &AudioEngine::playbackFailedChanged,
+            this, [this](bool failed) {
+        if (failed) {
+            emit error(QStringLiteral(
+                "Your speakers or headphones couldn't be opened, so you "
+                "can't hear the call"));
+        }
+    });
     // Opened WITHOUT blocking the GUI thread. On macOS opening the devices
     // (VoiceProcessingIO, a Bluetooth headset changing profile) takes one
     // to three seconds, and the blocking start() froze the whole window
@@ -858,7 +868,17 @@ void VoiceEngine::removePeer(const QString& userId) {
     cancelConnectWatchdog(userId);
     const bool held = m_peers.contains(userId);
     if (auto* peer = m_peers.take(userId)) {
-        if (m_audioEngine) m_audioEngine->removePeer(userId);
+        // Cut it off before anything else. Its queued events (state, SDP,
+        // candidates, media) would otherwise still be delivered until the
+        // deferred delete runs, and every handler looks the peer up by
+        // USER id: a late Failed tore down the replacement built in the
+        // same turn, and late media rebuilt a jitter buffer or decoder for
+        // somebody who had left.
+        peer->disconnect(this);
+        if (m_audioEngine) {
+            disconnect(m_audioEngine, nullptr, peer, nullptr);
+            m_audioEngine->removePeer(userId);
+        }
         peer->deleteLater();
     }
     // Only the buffer for the call we're actually dropping. The replace

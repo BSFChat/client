@@ -447,6 +447,9 @@ void ScreenShareController::refreshWindows()
 
 void ScreenShareController::startForWindow(int windowIndex)
 {
+    // A share belongs to a call. Only reachable from a picker left open
+    // after the call ended; starting then would go out to the next one.
+    if (!inCall()) return;
     // "Hide my IP while sharing", checked BEFORE anything starts. A share that
     // began and then found there was no relay would be a share that silently
     // did not hide the address it promised to hide — the one outcome this
@@ -505,8 +508,12 @@ void ScreenShareController::setServerManager(ServerManager* mgr)
     // started must still be watched.
     connect(mgr, &ServerManager::serverAdded,
             this, &ScreenShareController::rewireVoiceLeaveWatch);
-    connect(mgr, &ServerManager::serverRemoved,
-            this, &ScreenShareController::rewireVoiceLeaveWatch);
+    connect(mgr, &ServerManager::serverRemoved, this, [this]() {
+        rewireVoiceLeaveWatch();
+        // The removed connection may have been the one in the call, and
+        // nothing watches it any more.
+        if (!m_servers->callServer()) endForCall();
+    });
     rewireVoiceLeaveWatch();
 }
 
@@ -527,11 +534,38 @@ void ScreenShareController::rewireVoiceLeaveWatch()
             // Mirror CameraController: tear down the share the moment
             // no connection is in voice anymore, so a follow-up join
             // doesn't silently resume sharing the screen.
-            if (m_active && !m_servers->voiceServer()) {
-                stop();
-            }
+            //
+            // NOT conditional on m_active: a start still waiting (system
+            // picker, permission prompt, first frame) is not active yet,
+            // and would come up with no call and go out to the next one.
+            if (!m_servers->voiceServer()) endForCall();
+        }));
+        // A start made while still joining belongs to a call that may
+        // never happen; activeVoiceRoomId does not move when it fails.
+        m_voiceRoomConns.append(
+            connect(sc, &ServerConnection::voiceConnectingChanged,
+                    this, [this]() {
+            if (!m_servers->callServer()) endForCall();
         }));
     }
+}
+
+bool ScreenShareController::inCall() const
+{
+    if (!m_servers || m_servers->callServer()) return true;
+    qInfo("[screenshare] not in a call — not starting");
+    return false;
+}
+
+void ScreenShareController::endForCall()
+{
+#ifdef Q_OS_MACOS
+    // stop() leaves a picker that is still open alone, because closing a
+    // shared window while re-picking must not throw the new pick away.
+    // With the call over, nothing it returns is wanted.
+    if (m_mac) m_mac->cancelPicker();
+#endif
+    stop();
 }
 
 void ScreenShareController::start() { startForScreen(-1); }
@@ -657,6 +691,9 @@ static void applyEffectiveQuality(Settings* settings, ServerManager* servers)
 
 void ScreenShareController::startForScreen(int screenIndex)
 {
+    // A share belongs to a call. Only reachable from a picker left open
+    // after the call ended; starting then would go out to the next one.
+    if (!inCall()) return;
     // "Hide my IP while sharing", checked BEFORE anything starts. A share that
     // began and then found there was no relay would be a share that silently
     // did not hide the address it promised to hide — the one outcome this
@@ -821,6 +858,9 @@ void ScreenShareController::toggle()
 
 void ScreenShareController::showPicker()
 {
+    // A share belongs to a call. Only reachable from a picker left open
+    // after the call ended; starting then would go out to the next one.
+    if (!inCall()) return;
     applyEffectiveQuality(m_settings, m_servers);
 #ifdef Q_OS_MACOS
     m_lastError.clear();
@@ -942,8 +982,19 @@ void ScreenShareController::pushFrameToPeers()
         // The engine can be created AFTER the share started (share
         // first, join voice second), so the "stream on" this session
         // never heard about is replayed here (S-7).
-        if (m_active)
+        // The same goes for "hide my IP for this share", and first: turning
+        // it on rebuilds the peer connections. The check at start had no
+        // engine to ask, so a server without a relay is only found out here.
+        if (m_hideIpForShare && !voice->canHideIpAddress()) {
+            m_lastError = voice::relayRefusalMessage(voice::RelaySource::ShareOption);
+            emit lastErrorChanged();
+            stop();
+            return;
+        }
+        if (m_active) {
+            applyShareIpPrivacy(true);
             voice->announceVideoStreamState(VideoStreamId::Screen, true);
+        }
     }
 
     // RTP path: hand the raw frame to the encode worker. Capable

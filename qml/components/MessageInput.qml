@@ -892,6 +892,7 @@ Rectangle {
         }
 
         ScrollView {
+            id: inputScroll
             Layout.fillWidth: true
             Layout.fillHeight: true
 
@@ -902,9 +903,24 @@ Rectangle {
                     if (inputRoot.slowmodeRemaining > 0)
                         return "Slowmode — " + inputRoot.slowmodeRemaining + "s";
                     if (inputRoot.uploading) return "Uploading…";
-                    return "Message #" + inputRoot.roomName;
+                    return placeholderMetrics.elidedText;
                 }
                 placeholderTextColor: Theme.fg3
+                // One line, elided. The placeholder wraps with the TextArea
+                // and counts towards its implicit height, so a long channel
+                // name grew an empty composer to six lines.
+                TextMetrics {
+                    id: placeholderMetrics
+                    font: inputArea.font
+                    text: "Message #" + inputRoot.roomName
+                    elide: Text.ElideRight
+                    // From the composer's width, not the TextArea's or the
+                    // ScrollView's: both follow the TextArea's implicit
+                    // width, which includes the placeholder — a binding
+                    // loop. 160 covers the attach and emoji buttons, the
+                    // row's margins and the text padding.
+                    elideWidth: Math.max(0, inputRoot.width - 160)
+                }
 
                 Accessible.role: Accessible.EditableText
                 Accessible.name: inputRoot.roomName !== ""
@@ -988,7 +1004,7 @@ Rectangle {
                             return;
                         }
                         if (event.key === Qt.Key_Tab
-                            || (event.key === Qt.Key_Return
+                            || ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
                                 && !(event.modifiers & Qt.ShiftModifier))) {
                             if (members.length > 0) {
                                 inputRoot._insertMention(
@@ -1108,7 +1124,7 @@ Rectangle {
                         return;
                     }
                 }
-                Keys.onReturnPressed: (event) => {
+                function _returnPressed(event) {
                     // An open mention or slash popup owns Enter. Qt runs this
                     // specific handler BEFORE Keys.onPressed, so without
                     // handing the event on, Enter sent the half-typed text
@@ -1132,13 +1148,32 @@ Rectangle {
                         event.accepted = true;
                     }
                 }
+                Keys.onReturnPressed: (event) => _returnPressed(event)
+                // The keypad's Enter is a different key with its own
+                // handler; without this it inserted a newline.
+                Keys.onEnterPressed: (event) => _returnPressed(event)
                 Keys.onEscapePressed: (event) => {
+                    // Like Enter above: this runs BEFORE Keys.onPressed and
+                    // starts out accepted, so the Esc branches there that
+                    // close the mention, emoji and slash popups never ran,
+                    // and Esc with a popup open cancelled the edit or reply
+                    // underneath it instead. An open popup gets Esc first.
+                    if (inputRoot.mentionAnchor >= 0 || inputRoot.emojiAnchor >= 0
+                        || (inputRoot.slashAnchor >= 0
+                            && inputRoot._slashMatches().length > 0)) {
+                        event.accepted = false;
+                        return;
+                    }
                     if (inputRoot.editingEventId !== "") {
                         inputRoot.cancelEditing();
                         event.accepted = true;
                     } else if (inputRoot.replyToEventId !== "") {
                         inputRoot.cancelReplying();
                         event.accepted = true;
+                    } else {
+                        // Nothing to cancel here: let it reach whatever
+                        // encloses the composer.
+                        event.accepted = false;
                     }
                 }
             }
@@ -1967,31 +2002,16 @@ Rectangle {
         return null;
     }
 
-    // Expand markdown-lite formatting into HTML for the formatted_body
-    // field. Intentionally minimal — no full CommonMark — just the
-    // four things chat users actually want: **bold**, *italic*, `code`,
-    // and ```code blocks```. Input is already HTML-escaped before we
-    // run this, so we swap markers rather than inject tags.
-    function _markdownToHtml(escaped) {
-        var out = escaped;
-        // Fenced code blocks first so their contents don't get
-        // re-interpreted as inline markdown.
-        out = out.replace(/```([\s\S]*?)```/g, function(_, code) {
-            return "<pre><code>" + code + "</code></pre>";
-        });
-        out = out.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-        out = out.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
-        // Single-asterisk italics — avoid matching leftovers from the
-        // **bold** pass by requiring a non-asterisk neighbour.
-        out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<i>$2</i>");
-        // __underline__ (rare but convenient)
-        out = out.replace(/__([^_\n]+)__/g, "<u>$1</u>");
-        return out;
-    }
-    // Detect whether the body carries any of the markdown markers so
-    // we only pay the HTML formatted_body cost when useful.
-    function _hasMarkdown(text) {
-        return /`|\*\*|(?:^|[^*])\*[^*\n]/.test(text) || text.indexOf("__") >= 0;
+    // formatted_body for `text`, from the same C++ renderer that draws a
+    // received message without one (ServerConnection.composerHtml →
+    // MarkdownParser::toHtml): links, ~~strike~~, > quotes, #channels, bare
+    // URLs and ||spoilers|| included. "" when nothing needs formatting. This
+    // used to be a second, smaller markdown dialect in JS, so a message with
+    // a mention (which forces a formatted_body) lost everything but bold,
+    // italic, code and underline.
+    function _markdownHtml(text) {
+        var s = serverManager.activeServer;
+        return (s && s.composerHtml) ? s.composerHtml(text) : "";
     }
 
     function sendCurrentMessage() {
@@ -2203,19 +2223,16 @@ Rectangle {
             if (inputRoot._mentionRegExp(t.token).test(text)) activeMentions.push(t);
         }
 
-        var hasMarkdown = _hasMarkdown(text);
-        if (activeMentions.length === 0 && !hasMarkdown) return { html: "", uids: [] };
+        var md = _markdownHtml(text);
+        if (activeMentions.length === 0 && md === "") return { html: "", uids: [] };
 
-        // Escape HTML first so no user-typed `<` creates a spurious tag,
-        // then swap each tracked token for a proper anchor + expand
-        // markdown. Order matters: mentions replace EXACT tokens, which
-        // are plain text with no markdown characters, so markdown
-        // expansion after mention-swap is safe.
-        var html = text.replace(/&/g, "&amp;")
-                       .replace(/</g, "&lt;")
-                       .replace(/>/g, "&gt;");
-        if (hasMarkdown) html = _markdownToHtml(html);
-        html = html.replace(/\n/g, "<br>");
+        // The rendered markdown (already escaped), or the escaped text with
+        // its line breaks; then each tracked token becomes an anchor.
+        var html = md !== "" ? md
+                             : text.replace(/&/g, "&amp;")
+                                   .replace(/</g, "&lt;")
+                                   .replace(/>/g, "&gt;")
+                                   .replace(/\n/g, "<br>");
         var uids = [];
         for (var j = 0; j < activeMentions.length; j++) {
             var m = activeMentions[j];
@@ -2235,7 +2252,9 @@ Rectangle {
             // Boundary-matched, not split/join: a plain substring swap
             // rewrote the "@Al" inside "@Alice" and cut the longer name
             // in half, leaving a broken anchor and a stray "ice".
-            html = html.replace(inputRoot._mentionRegExp(m.token, "g"),
+            // In markup a token can also follow a tag (a <br>, a <b>).
+            html = html.replace(new RegExp("(^|\\s|>)" + inputRoot._escapeRegExp(m.token)
+                                           + "(?![A-Za-z0-9_-])", "g"),
                                 function(_, lead) { return lead + anchor; });
             if (uids.indexOf(m.userId) < 0) uids.push(m.userId);
         }

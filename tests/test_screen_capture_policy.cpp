@@ -13,6 +13,7 @@
 // fix is about.
 
 #include "voice/ScreenCapturePolicy.h"
+#include "voice/CameraCapturePreset.h"
 
 #include <QFile>
 #include <QRegularExpression>
@@ -36,6 +37,15 @@ private:
     static QString capturerCode()
     {
         QString src = capturerSource();
+        src.remove(QRegularExpression(QStringLiteral("//[^\n]*")));
+        return src;
+    }
+
+    static QString code(const char* relPath)
+    {
+        QFile f(QStringLiteral(BSFCHAT_SRC_DIR "/") + QLatin1String(relPath));
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        QString src = QString::fromUtf8(f.readAll());
         src.remove(QRegularExpression(QStringLiteral("//[^\n]*")));
         return src;
     }
@@ -272,6 +282,45 @@ private slots:
         QVERIFY2(code.contains(QStringLiteral("dispatch_semaphore_wait")),
                  "~MacScreenCapturer no longer waits for the stream stop "
                  "to complete before the object goes.");
+    }
+
+    // --- Leaving the call while the picker is still open ---------------
+
+    // Regression: stop() leaves a pending picker alone, so leaving the
+    // call with the picker open let the later pick start a share with no
+    // call, which then went out to the next one.
+    void leavingTheCallCancelsAPendingPicker()
+    {
+        const QString mm = capturerCode();
+        QVERIFY(!mm.isEmpty());
+        const int at = mm.indexOf(QStringLiteral("void MacScreenCapturer::cancelPicker()"));
+        QVERIFY2(at >= 0, "MacScreenCapturer::cancelPicker() is gone");
+        const QString body = mm.mid(at, mm.indexOf(QLatin1Char('}'), at) - at);
+        QVERIFY(body.contains(QStringLiteral("m_pickerPending = false")));
+        QVERIFY(code("voice/MacScreenCapturer.h").contains(
+            QStringLiteral("void cancelPicker();")));
+
+        const QString ctl = code("voice/ScreenShareController.cpp");
+        const int end = ctl.indexOf(QStringLiteral("void ScreenShareController::endForCall()"));
+        QVERIFY(end >= 0);
+        QVERIFY(ctl.mid(end, 400).contains(QStringLiteral("m_mac->cancelPicker()")));
+    }
+
+    // --- macOS camera capture size ----------------------------------
+
+    // Regression: the capture was fixed at 640x480, so the camera's
+    // max-width setting could only ever make the picture smaller.
+    void cameraPresetCoversTheMaxWidth()
+    {
+        using campreset::Size;
+        QCOMPARE(campreset::forMaxWidth(320), Size::Vga);
+        QCOMPARE(campreset::forMaxWidth(640), Size::Vga);
+        QCOMPARE(campreset::forMaxWidth(641), Size::Hd720);
+        QCOMPARE(campreset::forMaxWidth(1280), Size::Hd720);
+        QCOMPARE(campreset::forMaxWidth(1920), Size::Hd1080);
+        QCOMPARE(campreset::forMaxWidth(3840), Size::Hd1080);
+        QVERIFY(code("voice/MacCameraCapturer.mm").contains(
+            QStringLiteral("campreset::forMaxWidth(maxWidth)")));
     }
 };
 

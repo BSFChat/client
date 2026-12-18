@@ -249,4 +249,9 @@ private:
     // can't outlive the call.
     bool m_hideIpForShare = false;
     void rewireVoiceLeaveWatch();
+    // The call is over: stop, including a start that is still pending.
+    void endForCall();
+    // Whether a start may go ahead: in a call, or joining one. True with
+    // no ServerManager (tests).
+    bool inCall() const;
 };

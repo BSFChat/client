@@ -22,9 +22,11 @@
 #include "model/SelfRoleModel.h"
 #include "util/EventGuard.h"
 #include "util/JsonSafe.h"
+#include "util/MarkdownParser.h"
 #include "util/MediaUrl.h"
 #include "util/MemberCache.h"
 #include "util/MentionBadge.h"
+#include "util/TypingExpiry.h"
 #include "util/ModerationScope.h"
 #include "util/PermissionMath.h"
 #include "util/SedEdit.h"
@@ -53,6 +55,9 @@
 #include <QUrl>
 #include <QDateTime>
 #include <algorithm>
+#include <cmath>
+#include <memory>
+#include <limits>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -76,6 +81,8 @@ namespace js = bsfchat::jsonsafe;
 // silently. QPermission is Qt 6.5+; older Qt just skips this.
 #if QT_CONFIG(permissions)
 #include <QCoreApplication>
+#include <QGuiApplication>
+#include <QPointer>
 #include <QPermissions>
 #endif
 
@@ -84,6 +91,8 @@ namespace js = bsfchat::jsonsafe;
 // burst a room entry produces, short enough that another device sees the
 // channel read effectively at once.
 static constexpr int kReadMarkerCoalesceMs = 750;
+// Network/server failures of one read marker retried this many times.
+static constexpr int kReadMarkerMaxRetries = 3;
 
 // HistoryFillStop as a word, for the channel-switch trace. Not a QMetaEnum:
 // util/HistoryFill.h is header-only and Qt-Core-free on purpose, so that its
@@ -187,6 +196,9 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     connect(m_client, &MatrixClient::messageSendAccepted, this,
         [this](const QString& localId, const QString& eventId) {
             m_messageModel->confirmLocalEcho(localId, eventId);
+            // Accepted, wherever the user is now: it comes back with the
+            // room's history, so the outbox has nothing left to keep.
+            dropFromOutbox(localId, false);
             // A forward has no echo (it lands in another room): confirm it.
             const auto fwd = m_pendingForwards.constFind(localId);
             if (fwd != m_pendingForwards.cend()) {
@@ -203,6 +215,19 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
             // leaving the person to guess from a toast that has already gone.
             m_messageModel->failLocalEcho(localId, error);
             m_pendingForwards.remove(localId);
+            // Kept for Retry when it is an echo (even of a room no longer
+            // open: it is re-shown, failed, when the user goes back); the
+            // client's copy of anything else — an edit, a forward — is not
+            // retried from here, so it is let go.
+            bool echo = false;
+            for (auto& e : m_outbox) {
+                if (e.localId != localId) continue;
+                e.failed = true;
+                e.failureReason = error;
+                echo = true;
+                break;
+            }
+            if (!echo) m_client->forgetMessage(localId);
             // An edit's echo is the target row itself: put it back, and hand
             // the text to the composer so it is not lost.
             QString failedBody;
@@ -217,6 +242,11 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     // The server's real upload ceiling when it says; otherwise its default.
     connect(m_client, &MatrixClient::serverLimitsChanged,
             this, &ServerConnection::maxMessageBytesChanged);
+    // Feeds canCreatePrivateChannel, read through permissionsGeneration.
+    connect(m_client, &MatrixClient::serverFeaturesChanged, this, [this]() {
+        ++m_permissionsGeneration;
+        emit permissionsChanged();
+    });
     connect(m_client, &MatrixClient::mediaConfigResult, this, [this](qint64 bytes) {
         const qint64 next = bytes > 0 ? bytes : bsfchat::client::share::kDefaultMaxUploadBytes;
         if (next == m_maxUploadBytes) return;
@@ -228,6 +258,12 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     // (loadDirectRoomsForAccount), not here: the server address alone does
     // not say whose conversations they are (audit 3, #11).
     m_messageModel->setDisplayNameCache(&m_userDisplayNames);
+    // An echo that found its server copy (a PUT that timed out but landed),
+    // or that the user dismissed, leaves the outbox.
+    connect(m_messageModel, &MessageModel::localEchoReconciled, this,
+            [this](const QString& localId) { dropFromOutbox(localId, true); });
+    connect(m_messageModel, &MessageModel::localEchoDiscarded, this,
+            [this](const QString& localId) { dropFromOutbox(localId, true); });
     m_memberListModel->setDisplayNameCache(&m_userDisplayNames);
     m_messageModel->setAccessTokenSource(&m_accessToken);
     m_messageModel->setBotUserCache(&m_botUserIds);
@@ -552,7 +588,7 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     // initial sync: catch-up, not live traffic, so it must not notify for
     // every unread message on the server.
     connect(m_syncLoop, &SyncLoop::sinceTokenAbandoned, this,
-            [this] { m_catchUpSyncPending = true; });
+            &ServerConnection::beginSyncEpoch);
     connect(m_client, &MatrixClient::joinedRoomsResult, this,
             &ServerConnection::onJoinedRoomsResult);
 
@@ -608,13 +644,29 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     connect(m_client, &MatrixClient::stateEventError, this,
             [this](const QString& roomId, const QString& eventType,
                    const QString& stateKey, int status, const QString& error) {
-        Q_UNUSED(roomId);
+        // The old-server half of a private channel create: the channel exists
+        // and is public, and the override that would hide it was refused.
+        // Leaving it up is how a "private" channel ended up visible to all,
+        // so it goes, and the user is told in one message why.
+        if (eventType == QString::fromUtf8(bsfchat::event_type::kChannelPermissions)
+            && stateKey == QStringLiteral("role:everyone")
+            && m_privateChannelFallbacks.remove(roomId)) {
+            deleteChannel(roomId);
+            emitFeedback(tr("Couldn't make the channel private (%1), so it was deleted "
+                            "rather than left visible to everyone. Making a private "
+                            "channel on this server needs Manage Roles.")
+                             .arg(status == 403 ? tr("not allowed")
+                                                : (error.isEmpty() ? tr("HTTP %1").arg(status) : error)),
+                         QStringLiteral("error"));
+            return;
+        }
         QString key = eventType + QStringLiteral("|") + stateKey;
         if (auto it = m_pendingStateUndo.find(key); it != m_pendingStateUndo.end()) {
             auto undo = std::move(it.value());
             m_pendingStateUndo.erase(it);
             if (undo) undo();
         }
+        finishPendingWrite(pendingWriteKey(eventType, stateKey, roomId), false);
         // Short tag for the toast — lets QML switch on it to tailor wording.
         QString kind;
         if (eventType == QStringLiteral("bsfchat.member.roles")) kind = "role-assign";
@@ -622,6 +674,7 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
         else if (eventType == QStringLiteral("bsfchat.channel.permissions")) kind = "channel-override";
         else if (eventType == QStringLiteral("bsfchat.channel.settings")) kind = "channel-settings";
         else if (eventType == QStringLiteral("bsfchat.server.roles")) kind = "server-roles";
+        else if (eventType == QString::fromUtf8(bsfchat::event_type::kServerScreenShare)) kind = "screen-share";
         else if (eventType == QString::fromUtf8(bsfchat::event_type::kRoomPinnedEvents)) kind = "pin";
         else kind = eventType;
         // Only the third argument is a candidate for replacement. `kind` is
@@ -645,6 +698,13 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
             return;
         }
         emit stateWriteFailed(kind, status, error);
+    });
+    connect(m_client, &MatrixClient::stateEventSent, this,
+            [this](const QString& roomId, const QString& eventType, const QString& stateKey) {
+        if (eventType == QString::fromUtf8(bsfchat::event_type::kChannelPermissions)
+            && stateKey == QStringLiteral("role:everyone"))
+            m_privateChannelFallbacks.remove(roomId);
+        finishPendingWrite(pendingWriteKey(eventType, stateKey, roomId), true);
     });
 
     // Connect room members response
@@ -924,6 +984,21 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
     connect(m_readMarkerTimer, &QTimer::timeout, this,
             &ServerConnection::flushReadMarkers);
 
+    // Typing expiry: drops anyone not re-reported for kTypingExpiryMs, for
+    // servers that never send the empty list (util/TypingExpiry.h). Runs only
+    // while somebody is typing somewhere.
+    m_typingExpiryTimer = new QTimer(this);
+    m_typingExpiryTimer->setInterval(5000);
+    connect(m_typingExpiryTimer, &QTimer::timeout, this, [this]() {
+        if (bsfchat::client::expireTyping(m_roomTyping, m_roomTypingSeenMs,
+                                          QDateTime::currentMSecsSinceEpoch())) {
+            ++m_typingGeneration;
+            emit roomTypingChanged();
+            refreshTypingDisplay();
+        }
+        if (m_roomTyping.isEmpty()) m_typingExpiryTimer->stop();
+    });
+
     // Stop timer: sends typing=false after 5 seconds of no typing activity
     m_typingStopTimer = new QTimer(this);
     m_typingStopTimer->setSingleShot(true);
@@ -1160,6 +1235,23 @@ ServerConnection::ServerConnection(const QString& serverUrl, QObject* parent)
                                      : tr("Could not change your display name: %1").arg(error),
                      QStringLiteral("error"));
     });
+    connect(m_client, &MatrixClient::moderationReplied, this,
+            &ServerConnection::onModerationReplied);
+    connect(m_client, &MatrixClient::serverBansPage, this, &ServerConnection::onServerBansPage);
+    connect(m_client, &MatrixClient::serverBansFailed, this,
+            &ServerConnection::onServerBansFailed);
+    connect(m_client, &MatrixClient::channelMoveFailed, this,
+            [this](const QString&, const QString& error) {
+        emitFeedback(error.isEmpty() ? tr("Could not move the channel.")
+                                     : tr("Could not move the channel: %1").arg(error),
+                     QStringLiteral("error"));
+    });
+    connect(m_client, &MatrixClient::avatarUrlUpdateFailed, this,
+            [this](const QString& error) {
+        emitFeedback(error.isEmpty() ? tr("Could not change your avatar.")
+                                     : tr("Could not change your avatar: %1").arg(error),
+                     QStringLiteral("error"));
+    });
     connect(m_client, &MatrixClient::presenceUpdateFailed, this,
             [this](const QString& error) {
         emitFeedback(error.isEmpty() ? tr("Could not update your status.")
@@ -1394,6 +1486,10 @@ void ServerConnection::applyLoginResponse(const bsfchat::LoginResponse& resp)
     m_forceFullSync = true;
     m_syncLoop->setSince(QString());
     if (m_cacheWired) m_cache->clearSyncToken();
+    // Everything else a broken sync chain needs, exactly as for a token the
+    // server abandoned: no notification burst for the catch-up, no cached
+    // window replayed across the gap.
+    if (m_firstSyncProcessed) beginSyncEpoch();
 
     emit userIdChanged();
     emit displayNameChanged();
@@ -1786,6 +1882,10 @@ void ServerConnection::disconnectFromServer()
     m_timelines.clear();
     m_persistedTimelineGen.clear();
     m_membersFetchedAt.clear();
+    // Unsent messages belong to the account that wrote them, for the same
+    // reason: never re-shown (or retried) under another one.
+    for (const auto& e : std::as_const(m_outbox)) m_client->forgetMessage(e.localId);
+    m_outbox.clear();
     // Queued read markers belong to the session being torn down; sending
     // them after it would go out with whatever token comes next, or none.
     // Forget that they were "sent" too, so the next advance after a
@@ -1794,6 +1894,7 @@ void ServerConnection::disconnectFromServer()
     for (const QString& roomId : std::as_const(m_pendingReadMarkers))
         m_sentReadMarkerTs.remove(roomId);
     m_pendingReadMarkers.clear();
+    m_readMarkerRetries.clear();
 
     m_connected = false;
     m_connectionStatus = 0;
@@ -1875,15 +1976,22 @@ void ServerConnection::startSync()
         // rooms again.
         connect(m_syncLoop, &SyncLoop::sinceTokenAbandoned, this, [this] {
             m_cache->clearSyncToken();
-            m_resumedFromCache = false;
-            // The chain of syncs that guaranteed head-currency is broken, so
-            // no window may be replayed until a full sync has re-established
-            // it. Stale, not dropped: the events are still worth having once
-            // the next sync vouches for them.
-            m_timelines.markStale();
         });
     }
     m_syncLoop->start();
+}
+
+void ServerConnection::beginSyncEpoch()
+{
+    // The next reply is a full initial sync: catch-up, not live traffic, so
+    // it must not notify for every unread message on the server.
+    m_catchUpSyncPending = true;
+    m_resumedFromCache = false;
+    // The chain of syncs that guaranteed head-currency is broken, so no
+    // window may be replayed until a full sync has re-established it. Stale,
+    // not dropped: the full sync restarts each window it cannot join up to
+    // (`limited`, in processSyncResponse) and keeps the rest.
+    m_timelines.markStale();
 }
 
 qint64 ServerConnection::sinceRoomOpenMs() const
@@ -2095,11 +2203,16 @@ void ServerConnection::setActiveRoom(const QString& roomId)
         // freshness rule in store/RoomTimelineCache.h, and note that
         // ingestHistoryEvents PREPENDS the fill's first page under whatever
         // is loaded, which is only correct if nothing newer is missing.
+        // Unsent messages of this room first: the timeline below slots in
+        // above them, and a cached or fetched copy of one that did land
+        // adopts its row rather than duplicating it.
+        restoreOutbox(roomId);
         int cachedRows = 0;
         if (m_timelines.isFresh()) {
             if (const auto* window = m_timelines.window(roomId)) {
+                const int before = m_messageModel->rowCount();
                 m_messageModel->ingestCachedWindow(*window, m_userId);
-                cachedRows = m_messageModel->rowCount();
+                cachedRows = m_messageModel->rowCount() - before;
             }
         }
         if (cachedRows > 0) {
@@ -2121,9 +2234,61 @@ void ServerConnection::setActiveRoom(const QString& roomId)
     refreshUnreadState();
 }
 
+// Rebuild the active-room typing display string. We resolve user ids ->
+// display names lazily here (instead of in each per-room update) because only
+// the active room needs the rendered string; the sidebar just cares whether a
+// set is non-empty.
+void ServerConnection::refreshTypingDisplay()
+{
+    QString display;
+    {
+        const QStringList& typingIds = m_roomTyping.value(m_activeRoomId);
+        QStringList names;
+        for (const auto& uid : typingIds) {
+            QString dn = m_memberListModel ? m_memberListModel->displayNameForUser(uid) : QString();
+            if (dn.isEmpty()) {
+                dn = uid;
+                if (dn.startsWith('@')) {
+                    int colon = dn.indexOf(':');
+                    if (colon > 0) dn = dn.mid(1, colon - 1);
+                }
+            }
+            names.append(dn);
+        }
+        if (names.size() == 1) {
+            display = names[0] + " is typing...";
+        } else if (names.size() == 2) {
+            display = names[0] + " and " + names[1] + " are typing...";
+        } else if (names.size() > 2) {
+            display = "Several people are typing...";
+        }
+    }
+    if (display != m_typingDisplay) {
+        m_typingDisplay = display;
+        m_typingUsers = m_roomTyping.value(m_activeRoomId);
+        emit typingDisplayChanged();
+    }
+}
+
 void ServerConnection::setTimelineAtBottom(bool atBottom)
 {
     m_timelineAtBottom = atBottom;
+}
+
+void ServerConnection::setForegroundServer(bool foreground)
+{
+    m_foregroundServer = foreground;
+}
+
+bool ServerConnection::isViewingRoom(const QString& roomId) const
+{
+    if (roomId.isEmpty() || roomId != m_activeRoomId) return false;
+    if (!m_foregroundServer || !m_timelineAtBottom) return false;
+    // Application state, not window focus: a phone has no focused window,
+    // but it does report ApplicationActive while it is in front. No GUI
+    // application at all (unit tests) has nothing to be behind.
+    if (!qobject_cast<QGuiApplication*>(QCoreApplication::instance())) return true;
+    return QGuiApplication::applicationState() == Qt::ApplicationActive;
 }
 
 void ServerConnection::markRoomRead(const QString& roomId, qint64 tsMs)
@@ -2149,7 +2314,10 @@ void ServerConnection::markActiveRoomRead()
 {
     // Whatever happens below, anything already queued goes now: this is the
     // app leaving the foreground, and a suspended process runs no timers.
-    if (m_activeRoomId.isEmpty() || !m_timelineAtBottom || !m_messageModel) {
+    // Only the server on screen: every other connection's "active room" is
+    // just the one it would reopen, and nobody is looking at it.
+    if (m_activeRoomId.isEmpty() || !m_foregroundServer || !m_timelineAtBottom
+        || !m_messageModel) {
         flushReadMarkers();
         return;
     }
@@ -2163,7 +2331,54 @@ void ServerConnection::flushReadMarkers()
     m_readMarkerTimer->stop();
     if (m_pendingReadMarkers.isEmpty()) return;
     const QSet<QString> rooms = std::exchange(m_pendingReadMarkers, {});
-    for (const QString& roomId : rooms) m_client->sendReadMarker(roomId);
+    for (const QString& roomId : rooms) {
+        // Name the event the marker goes to. An empty body means "up to the
+        // room's newest", which also covers whatever arrived after the user
+        // last saw the room. Falls back to that when the event is not in the
+        // held window (old servers ignore the name either way).
+        const qint64 ts = m_sentReadMarkerTs.value(roomId, 0);
+        QString eventId;
+        if (ts > 0) {
+            if (const auto* window = m_timelines.window(roomId)) {
+                for (auto it = window->crbegin(); it != window->crend(); ++it) {
+                    if (static_cast<qint64>(it->origin_server_ts) <= ts) {
+                        eventId = QString::fromStdString(it->event_id);
+                        break;
+                    }
+                }
+            }
+        }
+        QPointer<ServerConnection> self(this);
+        m_client->sendReadMarker(roomId, eventId,
+            [self, roomId, ts](bool ok, bool transient) {
+                if (!self) return;
+                self->onReadMarkerResult(roomId, ts, ok, transient);
+            });
+    }
+}
+
+void ServerConnection::onReadMarkerResult(const QString& roomId, qint64 ts, bool ok,
+                                          bool transient)
+{
+    if (ok) {
+        m_readMarkerRetries.remove(roomId);
+        return;
+    }
+    // The dedupe recorded this advance as sent before it went out. Forget
+    // that, or every later markRoomRead for the same position is swallowed
+    // and the marker never reaches the server.
+    if (m_sentReadMarkerTs.value(roomId, 0) == ts) m_sentReadMarkerTs.remove(roomId);
+    // Retry a network or server failure a few times; a refusal (403) will
+    // not change by asking again.
+    const int tries = m_readMarkerRetries.value(roomId, 0);
+    if (!transient || tries >= kReadMarkerMaxRetries) {
+        m_readMarkerRetries.remove(roomId);
+        return;
+    }
+    m_readMarkerRetries.insert(roomId, tries + 1);
+    if (ts > 0 && m_sentReadMarkerTs.value(roomId, 0) < ts) m_sentReadMarkerTs.insert(roomId, ts);
+    m_pendingReadMarkers.insert(roomId);
+    if (!m_readMarkerTimer->isActive()) m_readMarkerTimer->start();
 }
 
 void ServerConnection::resyncNow()
@@ -2186,6 +2401,7 @@ void ServerConnection::sendMessage(const QString& body)
     // one /sync round trip later. See MessageModel::DeliveryState.
     const QString localId = m_client->sendMessage(m_activeRoomId, body);
     m_messageModel->appendLocalEcho(localId, body, QString(), m_userId);
+    addToOutbox(localId, body, {}, QStringLiteral("m.text"), {}, {});
 }
 
 void ServerConnection::sendEmote(const QString& body)
@@ -2198,6 +2414,7 @@ void ServerConnection::sendEmote(const QString& body)
     const QString localId = m_client->sendEmote(m_activeRoomId, body);
     m_messageModel->appendLocalEcho(localId, body, QString(), m_userId, {}, {},
                                     QStringLiteral("m.emote"));
+    addToOutbox(localId, body, {}, QStringLiteral("m.emote"), {}, {});
 }
 
 void ServerConnection::sendThreadReply(const QString& rootEventId, const QString& body,
@@ -2212,6 +2429,7 @@ void ServerConnection::sendThreadReply(const QString& rootEventId, const QString
     const QString localId = m_client->sendThreadReply(m_activeRoomId, body, rootEventId,
                                                       formattedBody, mentionedUserIds);
     m_messageModel->appendLocalEcho(localId, body, formattedBody, m_userId, {}, rootEventId);
+    addToOutbox(localId, body, formattedBody, QStringLiteral("m.text"), {}, rootEventId);
 }
 
 void ServerConnection::sendRichMessage(const QString& body,
@@ -2225,6 +2443,7 @@ void ServerConnection::sendRichMessage(const QString& body,
     const QString localId =
         m_client->sendRichMessage(m_activeRoomId, body, formattedBody, mentionedUserIds);
     m_messageModel->appendLocalEcho(localId, body, formattedBody, m_userId);
+    addToOutbox(localId, body, formattedBody, QStringLiteral("m.text"), {}, {});
 }
 
 void ServerConnection::editMessage(const QString& eventId, const QString& newBody,
@@ -2346,11 +2565,68 @@ void ServerConnection::replyToMessage(const QString& targetEventId, const QStrin
     const QString localId = m_client->replyToMessage(m_activeRoomId, body, targetEventId,
                                                      formattedBody, mentionedUserIds);
     m_messageModel->appendLocalEcho(localId, body, formattedBody, m_userId, targetEventId);
+    addToOutbox(localId, body, formattedBody, QStringLiteral("m.text"), targetEventId, {});
+}
+
+void ServerConnection::addToOutbox(const QString& localId, const QString& body,
+                                   const QString& formattedBody, const QString& msgtype,
+                                   const QString& replyToEventId,
+                                   const QString& threadRootId)
+{
+    if (localId.isEmpty()) return;
+    OutboxEntry e;
+    e.localId = localId;
+    e.roomId = m_activeRoomId;
+    e.body = body;
+    e.formattedBody = formattedBody;
+    e.msgtype = msgtype;
+    e.replyToEventId = replyToEventId;
+    e.threadRootId = threadRootId;
+    m_outbox.append(std::move(e));
+}
+
+void ServerConnection::dropFromOutbox(const QString& localId, bool forgetContent)
+{
+    for (int i = 0; i < m_outbox.size(); ++i) {
+        if (m_outbox[i].localId != localId) continue;
+        m_outbox.removeAt(i);
+        break;
+    }
+    if (forgetContent) m_client->forgetMessage(localId);
+}
+
+void ServerConnection::restoreOutbox(const QString& roomId)
+{
+    for (const auto& e : std::as_const(m_outbox)) {
+        if (e.roomId != roomId) continue;
+        m_messageModel->appendLocalEcho(e.localId, e.body, e.formattedBody, m_userId,
+                                        e.replyToEventId, e.threadRootId, e.msgtype);
+        if (e.failed) m_messageModel->failLocalEcho(e.localId, e.failureReason);
+    }
+}
+
+QString ServerConnection::composerHtml(const QString& text) const
+{
+    const QString html = MarkdownParser::toHtml(text);
+    return html == MarkdownParser::plainToHtml(text) ? QString() : html;
 }
 
 void ServerConnection::retryLocalEcho(const QString& localId)
 {
     if (!m_messageModel || m_activeRoomId.isEmpty()) return;
+    // The content as first sent, under the same transaction id. The row moves
+    // to the end as Sending and the outbox entry is live again.
+    if (m_messageModel->requeueLocalEcho(localId)) {
+        for (auto& e : m_outbox) {
+            if (e.localId != localId) continue;
+            e.failed = false;
+            e.failureReason.clear();
+            break;
+        }
+        if (m_client->resendMessage(localId)) return;
+        // The client no longer holds it (it cannot normally happen): fall back
+        // to rebuilding the send from the row, below.
+    }
     const QVariantMap p = m_messageModel->localEchoPayload(localId);
     if (p.isEmpty()) return;
     const QString body = p.value(QStringLiteral("body")).toString();
@@ -2360,6 +2636,7 @@ void ServerConnection::retryLocalEcho(const QString& localId)
     // The row's formatted body is display markup, not what was sent; re-send
     // the plain body and let the receivers render it, as for a plain send.
     m_messageModel->discardLocalEcho(localId);
+    dropFromOutbox(localId, true);
     if (msgtype == QLatin1String("m.emote")) sendEmote(body);
     else if (!root.isEmpty()) sendThreadReply(root, body);
     else if (!replyTo.isEmpty()) replyToMessage(replyTo, body);
@@ -2975,9 +3252,12 @@ void ServerConnection::jumpToRoomEvent(const QString& roomId, const QString& eve
     // Deferred exactly as the message-link path in ServerManager does it: the
     // room switch clears and repopulates the MessageModel, and MessageView has
     // to have processed those signals before the scroll request means anything.
-    if (!roomId.isEmpty() && roomId != m_activeRoomId) {
-        setActiveRoom(roomId);
-    }
+    //
+    // Called for the room already active too: setActiveRoom is a no-op for
+    // the room itself then, but it is what leaves the voice room's view, and
+    // a jump made from there (search, a link) otherwise scrolled a timeline
+    // nobody could see.
+    if (!roomId.isEmpty()) setActiveRoom(roomId);
     QMetaObject::invokeMethod(this, [this, eventId]() {
         emit scrollToEventRequested(eventId);
     }, Qt::QueuedConnection);
@@ -4286,26 +4566,39 @@ void ServerConnection::createChannelInCategory(const QString& name, const QStrin
         m_client->createChannelInCategory(requestId, name, categoryId, isVoice);
         return;
     }
-    // Once the server hands us THIS channel's room id, apply @everyone DENY
-    // VIEW_CHANNEL so it is invisible to non-admin roles by default. Admins
-    // still see it because ADMINISTRATOR short-circuits to all flags.
+    // Asked of the server in the create itself ("bsfchat.private"): a current
+    // server writes the @everyone DENY VIEW_CHANNEL override before anyone
+    // but us can see the room, and says so in its reply.
     //
-    // This used to hook "the very next createRoomSuccess" and only
-    // disconnect inside the success branch. If the create failed the hook
-    // stayed armed, so the NEXT channel the admin made — a public one —
-    // silently got everyone-DENY-VIEW and was invisible to the whole server
-    // with nothing in the UI to explain it. Worse, createRoomSuccess is
-    // connection-wide, so starting a DM while a private create was in flight
-    // applied the deny to the DM room instead.
+    // An older server ignores the key and creates the channel public, so the
+    // override is applied here as a second request — which needs
+    // MANAGE_ROLES, and used to leave the channel public when it failed. If
+    // it fails now the channel is deleted and the user is told why
+    // (m_privateChannelFallbacks, handled in the stateEventError hook).
+    //
+    // The hook is tied to THIS request's token, not "the next
+    // createRoomSuccess": that once applied the deny to the next public
+    // channel after a failed create, or to a DM started meanwhile.
+    const auto serverMadePrivate = std::make_shared<bool>(false);
+    auto madePrivate = connect(m_client, &MatrixClient::createRoomMadePrivate, this,
+                               [requestId, serverMadePrivate](const QString& id) {
+        if (id == requestId) *serverMadePrivate = true;
+    });
     bsfchat::net::awaitTokenedReply(
         m_client, this, requestId,
         &MatrixClient::createRoomSuccess, &MatrixClient::createRoomError,
-        [this](const QString& roomId) {
+        [this, madePrivate, serverMadePrivate](const QString& roomId) {
+            disconnect(madePrivate);
+            if (*serverMadePrivate) return;
+            m_privateChannelFallbacks.insert(roomId);
             m_client->setChannelPermission(roomId, "role:everyone",
                 /*allow=*/0, /*deny=*/0x0001 /*VIEW_CHANNEL*/);
         },
-        [this](const QString& error) { emitFeedback(error, QStringLiteral("error")); });
-    m_client->createChannelInCategory(requestId, name, categoryId, isVoice);
+        [this, madePrivate](const QString& error) {
+            disconnect(madePrivate);
+            emitFeedback(error, QStringLiteral("error"));
+        });
+    m_client->createChannelInCategory(requestId, name, categoryId, isVoice, true);
 }
 
 void ServerConnection::moveChannelToCategory(const QString& roomId, const QString& categoryId)
@@ -4352,8 +4645,20 @@ void ServerConnection::updateServerRoles(const QJsonArray& rolesJson)
 
     QJsonObject content;
     content[QStringLiteral("roles")] = rolesJson;
+
+    // Applied locally at once, so the next edit (a second move, a save right
+    // after an add) builds on this one — see PendingWrite in the header.
+    const QString eventType = QString::fromUtf8(bsfchat::event_type::kServerRoles);
+    beginPendingWrite(pendingWriteKey(eventType, QString(), targetRoom),
+                      QJsonObject{{QStringLiteral("roles"), m_serverRoles}}, m_serverRolesTs,
+                      [this](const QJsonObject& c, qint64 ts) {
+                          m_serverRolesTs = 0;
+                          applyServerRolesEvent(c, ts, true);
+                      });
+    applyServerRolesEvent(content, 0, true);
+
     QByteArray body = QJsonDocument(content).toJson(QJsonDocument::Compact);
-    m_client->setRoomState(targetRoom, QString::fromUtf8(bsfchat::event_type::kServerRoles), QString(), body);
+    m_client->setRoomState(targetRoom, eventType, QString(), body);
 }
 
 void ServerConnection::rebuildCategorizedRooms()
@@ -4499,9 +4804,24 @@ void ServerConnection::updateServerName(const QString& name)
     QJsonObject content{{"name", name}};
     // Preserve the existing avatar so a name update doesn't wipe the icon.
     if (!m_serverAvatarMxc.isEmpty()) content["avatar"] = m_serverAvatarMxc;
+    writeServerInfo(targetRoom, content);
+}
+
+void ServerConnection::writeServerInfo(const QString& targetRoom, const QJsonObject& content)
+{
+    // Applied locally at once (PendingWrite): a rename followed quickly by an
+    // icon change builds on the new name instead of writing the old one back.
+    const QString eventType = QString::fromUtf8(bsfchat::event_type::kServerInfo);
+    QJsonObject current{{"name", m_serverName}};
+    if (!m_serverAvatarMxc.isEmpty()) current["avatar"] = m_serverAvatarMxc;
+    beginPendingWrite(pendingWriteKey(eventType, QString(), targetRoom), current, m_serverInfoTs,
+                      [this](const QJsonObject& c, qint64 ts) {
+                          m_serverInfoTs = 0;
+                          applyServerInfoEvent(c, ts);
+                      });
+    applyServerInfoEvent(content, 0);
     QByteArray body = QJsonDocument(content).toJson(QJsonDocument::Compact);
-    m_client->setRoomState(targetRoom,
-        QString::fromUtf8(bsfchat::event_type::kServerInfo), QString(), body);
+    m_client->setRoomState(targetRoom, eventType, QString(), body);
 }
 
 void ServerConnection::setMaxScreenShareQuality(int level)
@@ -4529,17 +4849,31 @@ void ServerConnection::setScreenSharePolicy(int maxFps, int maxWidth,
     }
     if (targetRoom.isEmpty()) return;
 
-    // Optimistic update of the locally-cached policy so the UI
-    // reflects the change immediately. The sync echo will confirm
-    // (or revert if the room rejected the state event).
-    bool changed = false;
-    if (maxFps != m_maxScreenShareFps)     { m_maxScreenShareFps = maxFps; changed = true; }
-    if (maxWidth != m_maxScreenShareWidth) { m_maxScreenShareWidth = maxWidth; changed = true; }
-    if (maxJpeg != m_maxScreenShareJpeg)   { m_maxScreenShareJpeg = maxJpeg; changed = true; }
-    if (maxBitrateKbps != m_maxScreenShareBitrate) { m_maxScreenShareBitrate = maxBitrateKbps; changed = true; }
-    if (allowLossless != m_allowLossless)  { m_allowLossless = allowLossless; changed = true; }
-    if (changed) emit maxScreenSharePolicyChanged();
+    // Optimistic: applied locally at once so the UI reflects the change and
+    // the next axis edited builds on it. A refused write is rolled back
+    // through PendingWrite, which also keeps a sync echo of an earlier write
+    // from briefly reinstating what a later one replaced.
+    const QJsonObject content = screenShareContent(maxFps, maxWidth, maxJpeg,
+                                                   maxBitrateKbps, allowLossless);
+    const QString eventType = QString::fromUtf8(bsfchat::event_type::kServerScreenShare);
+    beginPendingWrite(pendingWriteKey(eventType, QString(), targetRoom),
+                      screenShareContent(m_maxScreenShareFps, m_maxScreenShareWidth,
+                                         m_maxScreenShareJpeg, m_maxScreenShareBitrate,
+                                         m_allowLossless),
+                      m_screenShareTs,
+                      [this](const QJsonObject& c, qint64 ts) {
+                          m_screenShareTs = 0;
+                          applyScreenShareEvent(c, ts);
+                      });
+    applyScreenShareEvent(content, 0);
 
+    QByteArray body = QJsonDocument(content).toJson(QJsonDocument::Compact);
+    m_client->setRoomState(targetRoom, eventType, QString(), body);
+}
+
+QJsonObject ServerConnection::screenShareContent(int maxFps, int maxWidth, int maxJpeg,
+                                                 int maxBitrateKbps, bool allowLossless)
+{
     // Build the wire event. -1 sentinels are dropped from the
     // payload so they read as "absent / no cap" on older clients.
     QJsonObject content;
@@ -4555,15 +4889,7 @@ void ServerConnection::setScreenSharePolicy(int maxFps, int maxWidth,
     if (maxWidth >= 0 && maxWidth < 1920) legacyPreset = std::min(legacyPreset, maxWidth < 1280 ? 0 : maxWidth < 1600 ? 1 : 2);
     if (maxJpeg >= 0  && maxJpeg  < 85) legacyPreset = std::min(legacyPreset, maxJpeg  < 60 ? 0 : maxJpeg  < 75 ? 1 : 2);
     content["max_quality"] = legacyPreset;
-    if (legacyPreset != m_maxScreenShareQuality) {
-        m_maxScreenShareQuality = legacyPreset;
-        emit maxScreenShareQualityChanged();
-    }
-
-    QByteArray body = QJsonDocument(content).toJson(QJsonDocument::Compact);
-    m_client->setRoomState(targetRoom,
-        QString::fromUtf8(bsfchat::event_type::kServerScreenShare),
-        QString(), body);
+    return content;
 }
 
 void ServerConnection::uploadServerAvatar(const QString& fileUrl)
@@ -4593,10 +4919,7 @@ void ServerConnection::uploadServerAvatar(const QString& fileUrl)
                     m_roomListModel->index(0), RoomListModel::RoomIdRole).toString();
             }
             if (targetRoom.isEmpty()) return;
-            QJsonObject content{{"name", m_serverName}, {"avatar", contentUri}};
-            QByteArray body = QJsonDocument(content).toJson(QJsonDocument::Compact);
-            m_client->setRoomState(targetRoom,
-                QString::fromUtf8(bsfchat::event_type::kServerInfo), QString(), body);
+            writeServerInfo(targetRoom, QJsonObject{{"name", m_serverName}, {"avatar", contentUri}});
         },
         // NOT emitMediaSendFailed: this upload is not the composer's, and the
         // composer decrements its in-flight count on every mediaSendFailed it
@@ -4900,32 +5223,9 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
                 QString topic = js::qstr(event.content.data, "topic");
                 m_roomListModel->updateRoomTopic(roomId, topic);
             } else if (type == QString::fromUtf8(bsfchat::event_type::kServerScreenShare)) {
-                int q = js::int32(event.content.data, "max_quality", 3);
-                q = std::clamp(q, 0, 3);
-                if (q != m_maxScreenShareQuality) {
-                    m_maxScreenShareQuality = q;
-                    emit maxScreenShareQualityChanged();
-                }
-                // New explicit policy fields. Sentinel values
-                // (-1) mean "no cap"; the client applies them as
-                // INT_MAX-equivalents during clamping.
-                int maxFps = js::int32(event.content.data, "max_fps", -1);
-                int maxWidth = js::int32(event.content.data, "max_width", -1);
-                int maxJpeg = js::int32(event.content.data, "max_jpeg_quality", -1);
-                int maxKbps = js::int32(event.content.data, "max_bitrate_kbps", -1);
-                bool allowLossless = js::boolean(event.content.data, "allow_lossless", true);
-                if (maxFps != m_maxScreenShareFps
-                    || maxWidth != m_maxScreenShareWidth
-                    || maxJpeg != m_maxScreenShareJpeg
-                    || maxKbps != m_maxScreenShareBitrate
-                    || allowLossless != m_allowLossless) {
-                    m_maxScreenShareFps = maxFps;
-                    m_maxScreenShareWidth = maxWidth;
-                    m_maxScreenShareJpeg = maxJpeg;
-                    m_maxScreenShareBitrate = maxKbps;
-                    m_allowLossless = allowLossless;
-                    emit maxScreenSharePolicyChanged();
-                }
+                QByteArray data = QByteArray::fromStdString(event.content.data.dump());
+                applyScreenShareEvent(QJsonDocument::fromJson(data).object(),
+                                      static_cast<qint64>(event.origin_server_ts));
             } else if (type == QString::fromUtf8(bsfchat::event_type::kRoomPinnedEvents)) {
                 // Matrix canonical pinned list is a JSON array under "pinned".
                 QStringList ids;
@@ -5005,18 +5305,9 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
                 }
                 m_roomListModel->updateSortOrder(roomId, order);
             } else if (type == QString::fromUtf8(bsfchat::event_type::kServerInfo)) {
-                QString name = js::qstr(event.content.data, "name");
-                if (name != m_serverName) {
-                    m_serverName = name;
-                    emit serverNameChanged();
-                }
-                QString mxc = js::qstr(event.content.data, "avatar");
-                if (mxc != m_serverAvatarMxc) {
-                    m_serverAvatarMxc = mxc;
-                    m_serverAvatarUrl = mxc.isEmpty() ? QString()
-                        : m_messageModel->resolveMediaUrl(mxc);
-                    emit serverAvatarUrlChanged();
-                }
+                QByteArray data = QByteArray::fromStdString(event.content.data.dump());
+                applyServerInfoEvent(QJsonDocument::fromJson(data).object(),
+                                     static_cast<qint64>(event.origin_server_ts));
             } else if (type == QString::fromUtf8(bsfchat::event_type::kServerRoles)) {
                 QByteArray data = QByteArray::fromStdString(event.content.data.dump());
                 applyServerRolesEvent(QJsonDocument::fromJson(data).object(),
@@ -5069,6 +5360,18 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
         // reports no highlight_count for the room — see the apply site below.
         int witnessedMentions = 0;
 
+        // A `limited` timeline (a full sync: first launch, a since token the
+        // server rejected, a re-login) starts after a gap. Appending it to
+        // the held window would leave that gap inside a window the end of
+        // this pass vouches for, so the batch starts the window over. If the
+        // room is open on screen its rows have the same gap — and a stale
+        // pagination cursor — so it is re-opened from the network instead.
+        bool reloadActiveRoom = false;
+        if (!m_hydratingFromCache && joinedRoom.timeline.limited) {
+            m_timelines.forget(roomId);
+            reloadActiveRoom = m_firstSyncProcessed && roomId == m_activeRoomId;
+        }
+
         // Process timeline events
         for (const auto& event : joinedRoom.timeline.events) {
             // One malformed event is skipped and logged, not the rest of the
@@ -5103,18 +5406,9 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
                 }
                 m_roomListModel->updateSortOrder(roomId, order);
             } else if (type == QString::fromUtf8(bsfchat::event_type::kServerInfo)) {
-                QString name = js::qstr(event.content.data, "name");
-                if (name != m_serverName) {
-                    m_serverName = name;
-                    emit serverNameChanged();
-                }
-                QString mxc = js::qstr(event.content.data, "avatar");
-                if (mxc != m_serverAvatarMxc) {
-                    m_serverAvatarMxc = mxc;
-                    m_serverAvatarUrl = mxc.isEmpty() ? QString()
-                        : m_messageModel->resolveMediaUrl(mxc);
-                    emit serverAvatarUrlChanged();
-                }
+                QByteArray data = QByteArray::fromStdString(event.content.data.dump());
+                applyServerInfoEvent(QJsonDocument::fromJson(data).object(),
+                                     static_cast<qint64>(event.origin_server_ts));
             } else if (type == QString::fromUtf8(bsfchat::event_type::kServerRoles)) {
                 QByteArray data = QByteArray::fromStdString(event.content.data.dump());
                 applyServerRolesEvent(QJsonDocument::fromJson(data).object(),
@@ -5137,6 +5431,12 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
                     applyChannelPermissionsEvent(roomId, key, QJsonDocument::fromJson(data).object(),
                                                  static_cast<qint64>(event.origin_server_ts));
                 }
+            } else if (type == QString::fromUtf8(bsfchat::event_type::kServerScreenShare)) {
+                // A cap changed while we were connected arrives here, not in
+                // the state section, and used to be ignored until a restart.
+                QByteArray data = QByteArray::fromStdString(event.content.data.dump());
+                applyScreenShareEvent(QJsonDocument::fromJson(data).object(),
+                                      static_cast<qint64>(event.origin_server_ts));
             } else if (type == QStringLiteral("m.room.power_levels")) {
                 // Legacy: ignored for enforcement.
             }
@@ -5334,7 +5634,7 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
             if (!m_hydratingFromCache) m_timelines.appendLive(roomId, event);
 
             // Add messages to active room's message model
-            if (roomId == m_activeRoomId) {
+            if (roomId == m_activeRoomId && !reloadActiveRoom) {
                 m_messageModel->appendEvent(event, m_userId);
             }
             } catch (const std::exception& e) {
@@ -5342,6 +5642,12 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
             } catch (...) {
                 bsfchat::client::logSkippedEvent(event, "sync timeline");
             }
+        }
+
+        if (reloadActiveRoom) {
+            m_messageModel->clear();
+            requestHistoryFill(bsfchat::client::HistoryFillKind::Open,
+                               bsfchat::client::kHistoryFirstPageLimit);
         }
 
         // First sight of this room: give it a read marker, or the channel
@@ -5362,24 +5668,30 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
 
         // Apply server-authoritative unread count. The server already accounts
         // for the read marker, sender-is-self filtering, and backfill — so we
-        // just mirror whatever it tells us.
-        int serverUnread = joinedRoom.unread_count.value_or(0);
-        // If this is the active room, we've effectively read everything that
-        // just arrived — stay at zero locally and bump the server's marker.
-        if (roomId == m_activeRoomId) {
+        // just mirror whatever it tells us. Except for the room actually on
+        // screen (isViewingRoom), which is read as it arrives, and a batch the
+        // view has already marked read while it landed (MessageView marks rows
+        // read as they arrive at the end of the list) — the count in this
+        // response predates that marker. See core/ReadState.h.
+        const bool viewingRoom = isViewingRoom(roomId);
+        const bool readLocally = roomId == m_activeRoomId && activeRoomHadNewMessage
+            && activeRoomNewestMsgTs > 0
+            && m_sentReadMarkerTs.value(roomId, 0) >= activeRoomNewestMsgTs;
+        const auto unread = bsfchat::client::syncUnreadUpdate(
+            viewingRoom, readLocally, joinedRoom.unread_count);
+        switch (unread.action) {
+        case bsfchat::client::SyncUnreadUpdate::Action::MarkRead:
             m_roomListModel->setUnreadCount(roomId, 0);
-            if (activeRoomHadNewMessage) {
-                m_client->sendReadMarker(roomId);
-                // Keep the client-side cursor in lockstep with the
-                // server marker. The notification-filter above uses
-                // this to suppress "already read" events on next
-                // cold start.
-                if (m_settings && activeRoomNewestMsgTs > 0) {
-                    m_settings->setLastReadTs(roomId, activeRoomNewestMsgTs);
-                }
-            }
-        } else {
-            m_roomListModel->setUnreadCount(roomId, serverUnread);
+            // Through markRoomRead, so the server marker, the local cursor
+            // the notification filter reads, and the dedupe advance together.
+            if (activeRoomHadNewMessage && activeRoomNewestMsgTs > 0)
+                markRoomRead(roomId, activeRoomNewestMsgTs);
+            break;
+        case bsfchat::client::SyncUnreadUpdate::Action::Set:
+            m_roomListModel->setUnreadCount(roomId, unread.value);
+            break;
+        case bsfchat::client::SyncUnreadUpdate::Action::Keep:
+            break;
         }
 
         // Mention badge, from unread_notifications.highlight_count.
@@ -5401,7 +5713,7 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
         // The three-way choice lives in mentionBadgeUpdate() so it can be tested
         // without a server; see util/MentionBadge.h.
         const auto badge = bsfchat::client::mentionBadgeUpdate(
-            roomId == m_activeRoomId, joinedRoom.highlight_count, witnessedMentions);
+            viewingRoom || readLocally, joinedRoom.highlight_count, witnessedMentions);
         switch (badge.action) {
         case bsfchat::client::MentionBadgeUpdate::Action::SetAbsolute:
             m_roomListModel->setMentionCount(roomId, badge.value);
@@ -5429,10 +5741,8 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
                     QString usrId = QString::fromStdString(uid.get<std::string>());
                     if (usrId != m_userId) users.append(usrId);
                 }
-                auto existing = m_roomTyping.value(roomId);
-                if (existing != users) {
-                    if (users.isEmpty()) m_roomTyping.remove(roomId);
-                    else m_roomTyping[roomId] = users;
+                if (bsfchat::client::noteTyping(m_roomTyping, m_roomTypingSeenMs, roomId,
+                                                users, QDateTime::currentMSecsSinceEpoch())) {
                     ++m_typingGeneration;
                     emit roomTypingChanged();
                 }
@@ -5445,38 +5755,11 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
         }
     }
 
-    // Rebuild the active-room typing display string. We resolve user
-    // ids → display names lazily here (instead of in each per-room
-    // update above) because only the active room needs the rendered
-    // string; the sidebar just cares whether a set is non-empty.
-    QString display;
-    {
-        const QStringList& typingIds = m_roomTyping.value(m_activeRoomId);
-        QStringList names;
-        for (const auto& uid : typingIds) {
-            QString dn = m_memberListModel ? m_memberListModel->displayNameForUser(uid) : QString();
-            if (dn.isEmpty()) {
-                dn = uid;
-                if (dn.startsWith('@')) {
-                    int colon = dn.indexOf(':');
-                    if (colon > 0) dn = dn.mid(1, colon - 1);
-                }
-            }
-            names.append(dn);
-        }
-        if (names.size() == 1) {
-            display = names[0] + " is typing...";
-        } else if (names.size() == 2) {
-            display = names[0] + " and " + names[1] + " are typing...";
-        } else if (names.size() > 2) {
-            display = "Several people are typing...";
-        }
-    }
-    if (display != m_typingDisplay) {
-        m_typingDisplay = display;
-        m_typingUsers = m_roomTyping.value(m_activeRoomId);
-        emit typingDisplayChanged();
-    }
+    // Servers that never send an empty typing list (see util/TypingExpiry.h)
+    // are covered by expiring entries here.
+    if (!m_roomTyping.isEmpty() && !m_typingExpiryTimer->isActive())
+        m_typingExpiryTimer->start();
+    refreshTypingDisplay();
 
     // Update active room name/topic after processing
     if (!m_activeRoomId.isEmpty()) {
@@ -5560,7 +5843,18 @@ void ServerConnection::processSyncResponse(const bsfchat::SyncResponse& response
     // Snapshot this sync for the next launch. Skipped while replaying, both
     // because it would be a no-op write and because the replay carries no
     // next_batch to record.
-    if (!m_hydratingFromCache) m_cache->recordSync(response);
+    if (!m_hydratingFromCache) {
+        m_cache->recordSync(response);
+        // recordSync dropped the stored window of every room this batch added
+        // to; make sure the next switch away from it writes one again.
+        for (const auto& [roomIdStr, joinedRoom] : response.rooms.join) {
+            for (const auto& event : joinedRoom.timeline.events) {
+                if (!bsfchat::client::RoomTimelineCache::cacheable(event)) continue;
+                m_persistedTimelineGen.remove(QString::fromStdString(roomIdStr));
+                break;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5582,8 +5876,15 @@ quint64 parseFlagsValue(const QJsonValue& v) {
 }
 } // namespace
 
-void ServerConnection::applyServerRolesEvent(const QJsonObject& content, qint64 originMs)
+void ServerConnection::applyServerRolesEvent(const QJsonObject& content, qint64 originMs,
+                                             bool force)
 {
+    // Our own write is in flight: record, do not show (PendingWrite).
+    if (!force && deferToPendingWrite(
+            pendingWriteKey(QString::fromUtf8(bsfchat::event_type::kServerRoles), QString(),
+                            QString()),
+            content, originMs))
+        return;
     // Stale-event guard — see header comment. A sync reply can return
     // multiple server.roles events across rooms; only the newest (by
     // origin_server_ts, which the server assigns monotonically) wins.
@@ -5629,7 +5930,7 @@ void ServerConnection::applyServerRolesEvent(const QJsonObject& content, qint64 
     for (const auto& r : m_roles) {
         if (r.permissions != 0) { current_is_real = true; break; }
     }
-    if (current_is_real && !incoming_is_real) {
+    if (current_is_real && !incoming_is_real && !force) {
         return;
     }
 
@@ -5669,6 +5970,12 @@ void ServerConnection::applyMemberRolesEvent(const QString& userId, const QJsonO
 void ServerConnection::applyChannelPermissionsEvent(const QString& roomId, const QString& stateKey,
                                                     const QJsonObject& content, qint64 originMs)
 {
+    if (originMs > 0
+        && deferToPendingWrite(
+               pendingWriteKey(QString::fromUtf8(bsfchat::event_type::kChannelPermissions),
+                               stateKey, roomId),
+               content, originMs))
+        return;
     auto key = qMakePair(roomId, stateKey);
     if (originMs > 0 && originMs < m_channelOverrideTs.value(key, 0)) return;
 
@@ -5710,6 +6017,79 @@ void ServerConnection::applyChannelSettingsEvent(const QString& roomId, const QJ
     emit serverRolesChanged();
     ++m_permissionsGeneration;
     emit permissionsChanged();
+}
+
+// Server identity and screen-share caps are server-wide documents, so the
+// same rule as server roles: the newest copy wins whichever room carried it
+// (an older copy in another room, or a replay after a restart, used to
+// overwrite a newer one depending on iteration order).
+void ServerConnection::applyServerInfoEvent(const QJsonObject& content, qint64 originMs)
+{
+    if (originMs > 0
+        && deferToPendingWrite(pendingWriteKey(QString::fromUtf8(bsfchat::event_type::kServerInfo),
+                                               QString(), QString()),
+                               content, originMs))
+        return;
+    if (originMs > 0 && originMs < m_serverInfoTs) return;
+    if (originMs > 0) m_serverInfoTs = originMs;
+    const QString name = content.value(QStringLiteral("name")).toString();
+    if (name != m_serverName) {
+        m_serverName = name;
+        emit serverNameChanged();
+    }
+    const QString mxc = content.value(QStringLiteral("avatar")).toString();
+    if (mxc != m_serverAvatarMxc) {
+        m_serverAvatarMxc = mxc;
+        m_serverAvatarUrl = mxc.isEmpty() ? QString()
+            : m_messageModel->resolveMediaUrl(mxc);
+        emit serverAvatarUrlChanged();
+    }
+}
+
+void ServerConnection::applyScreenShareEvent(const QJsonObject& content, qint64 originMs)
+{
+    if (originMs > 0
+        && deferToPendingWrite(
+               pendingWriteKey(QString::fromUtf8(bsfchat::event_type::kServerScreenShare),
+                               QString(), QString()),
+               content, originMs))
+        return;
+    if (originMs > 0 && originMs < m_screenShareTs) return;
+    if (originMs > 0) m_screenShareTs = originMs;
+    auto intOr = [&](const char* k, int dflt) {
+        // Same reading as js::int32: any number, truncated and clamped.
+        const QJsonValue v = content.value(QLatin1String(k));
+        if (!v.isDouble() || std::isnan(v.toDouble())) return dflt;
+        return static_cast<int>(std::clamp(v.toDouble(),
+                                           double(std::numeric_limits<int>::min()),
+                                           double(std::numeric_limits<int>::max())));
+    };
+    const int q = std::clamp(intOr("max_quality", 3), 0, 3);
+    if (q != m_maxScreenShareQuality) {
+        m_maxScreenShareQuality = q;
+        emit maxScreenShareQualityChanged();
+    }
+    // New explicit policy fields. Sentinel values (-1) mean "no cap"; the
+    // client applies them as INT_MAX-equivalents during clamping.
+    const int maxFps = intOr("max_fps", -1);
+    const int maxWidth = intOr("max_width", -1);
+    const int maxJpeg = intOr("max_jpeg_quality", -1);
+    const int maxKbps = intOr("max_bitrate_kbps", -1);
+    const QJsonValue lossless = content.value(QStringLiteral("allow_lossless"));
+    const bool allowLossless = lossless.isBool() ? lossless.toBool()
+                             : lossless.isDouble() ? lossless.toDouble() != 0.0 : true;
+    if (maxFps != m_maxScreenShareFps
+        || maxWidth != m_maxScreenShareWidth
+        || maxJpeg != m_maxScreenShareJpeg
+        || maxKbps != m_maxScreenShareBitrate
+        || allowLossless != m_allowLossless) {
+        m_maxScreenShareFps = maxFps;
+        m_maxScreenShareWidth = maxWidth;
+        m_maxScreenShareJpeg = maxJpeg;
+        m_maxScreenShareBitrate = maxKbps;
+        m_allowLossless = allowLossless;
+        emit maxScreenSharePolicyChanged();
+    }
 }
 
 namespace permmath = bsfchat::permmath;
@@ -5822,6 +6202,14 @@ bool ServerConnection::canManageChannel(const QString& roomId) const {
 }
 bool ServerConnection::canManageRoles(const QString& roomId) const {
     return (myPermissions(roomId) & 0x40ULL) != 0; // MANAGE_ROLES
+}
+bool ServerConnection::canCreatePrivateChannel() const {
+    // A server that hides the channel itself needs nothing beyond what
+    // creating it needs. An older one (or one that does not say) takes a
+    // second write, the @everyone override, which needs MANAGE_ROLES — and a
+    // refused one deletes the channel again, so do not offer it.
+    if (m_client->serverCreatesPrivateChannels()) return true;
+    return canManageRoles(QString());
 }
 bool ServerConnection::canAssignRole(const QString& roleId) const {
     if ((myPermissions(QString()) & bsfchat::permission::kAdministrator) != 0) return true;
@@ -5981,7 +6369,88 @@ QVariantList ServerConnection::channelOverrides(const QString& roomId) const {
 
 void ServerConnection::setChannelOverride(const QString& roomId, const QString& targetKey,
                                            quint64 allow, quint64 deny) {
+    // Applied locally at once (PendingWrite): toggling two permissions for
+    // one role in quick succession used to send the second built on the
+    // stale synced override, undoing the first.
+    const QString eventType = QString::fromUtf8(bsfchat::event_type::kChannelPermissions);
+    quint64 curAllow = 0, curDeny = 0;
+    for (const auto& ov : m_channelOverrides.value(roomId)) {
+        if (ov.targetKey == targetKey) { curAllow = ov.allow; curDeny = ov.deny; break; }
+    }
+    auto hex = [](quint64 v) { return QStringLiteral("0x") + QString::number(v, 16); };
+    const auto tsKey = qMakePair(roomId, targetKey);
+    beginPendingWrite(pendingWriteKey(eventType, targetKey, roomId),
+                      QJsonObject{{"allow", hex(curAllow)}, {"deny", hex(curDeny)}},
+                      m_channelOverrideTs.value(tsKey, 0),
+                      [this, roomId, targetKey, tsKey](const QJsonObject& c, qint64 ts) {
+                          m_channelOverrideTs.remove(tsKey);
+                          applyChannelPermissionsEvent(roomId, targetKey, c, ts);
+                      });
+    applyChannelPermissionsEvent(roomId, targetKey,
+                                 QJsonObject{{"allow", hex(allow)}, {"deny", hex(deny)}}, 0);
     m_client->setChannelPermission(roomId, targetKey, allow, deny);
+}
+
+QString ServerConnection::pendingWriteKey(const QString& eventType, const QString& stateKey,
+                                          const QString& roomId)
+{
+    // Server-wide documents are one document whichever room carries the
+    // write; a channel override is per room.
+    if (eventType == QString::fromUtf8(bsfchat::event_type::kChannelPermissions))
+        return eventType + QLatin1Char('|') + stateKey + QLatin1Char('|') + roomId;
+    return eventType + QLatin1Char('|') + stateKey;
+}
+
+namespace {
+// A write whose reply never came (the client was torn down under it) must not
+// hold synced copies back for ever.
+constexpr qint64 kPendingWriteStaleMs = 60 * 1000;
+}
+
+void ServerConnection::beginPendingWrite(const QString& key, const QJsonObject& current,
+                                         qint64 currentTs,
+                                         std::function<void(const QJsonObject&, qint64)> restore)
+{
+    auto& pw = m_pendingWrites[key];
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (pw.inFlight > 0 && now - pw.lastWriteMs > kPendingWriteStaleMs) pw = PendingWrite{};
+    if (pw.inFlight == 0) {
+        // First write of a burst: what is on screen now is the server's copy.
+        pw.confirmed = current;
+        pw.confirmedTs = currentTs;
+    }
+    ++pw.inFlight;
+    pw.lastWriteMs = now;
+    pw.restore = std::move(restore);
+}
+
+bool ServerConnection::deferToPendingWrite(const QString& key, const QJsonObject& content,
+                                           qint64 originMs)
+{
+    auto it = m_pendingWrites.find(key);
+    if (it == m_pendingWrites.end()) return false;
+    if (QDateTime::currentMSecsSinceEpoch() - it->lastWriteMs > kPendingWriteStaleMs) {
+        m_pendingWrites.erase(it);
+        return false;
+    }
+    if (originMs <= 0 || originMs >= it->confirmedTs) {
+        it->confirmed = content;
+        it->confirmedTs = originMs;
+    }
+    return true;
+}
+
+void ServerConnection::finishPendingWrite(const QString& key, bool ok)
+{
+    auto it = m_pendingWrites.find(key);
+    if (it == m_pendingWrites.end()) return;
+    if (--it->inFlight > 0) return;
+    PendingWrite pw = std::move(it.value());
+    m_pendingWrites.erase(it);
+    // Accepted: the local copy is what the server now holds, and its echo
+    // (if not already recorded) applies normally from here on. Refused: put
+    // back the newest copy the server has actually sent.
+    if (!ok && pw.restore) pw.restore(pw.confirmed, pw.confirmedTs);
 }
 
 void ServerConnection::setChannelSlowmode(const QString& roomId, int seconds) {
@@ -6409,16 +6878,85 @@ void ServerConnection::togglePinnedEvent(const QString& roomId, const QString& e
 
 void ServerConnection::kickMember(const QString& roomId, const QString& userId,
                                    const QString& reason) {
-    m_client->kickUser(roomId, userId, reason);
+    sendModeration(ModerationKind::Kick, userId, {roomId}, reason);
 }
 
 void ServerConnection::banMember(const QString& roomId, const QString& userId,
                                   const QString& reason) {
-    m_client->banUser(roomId, userId, reason);
+    sendModeration(ModerationKind::Ban, userId, {roomId}, reason);
 }
 
 void ServerConnection::unbanMember(const QString& roomId, const QString& userId) {
-    m_client->unbanUser(roomId, userId);
+    sendModeration(ModerationKind::Unban, userId, {roomId}, QString());
+}
+
+// One kick/ban/unban as the moderator asked for it, however many requests it
+// takes, reported once when the last reply is in. These used to be
+// fire-and-forget: a refused ban looked exactly like one that worked.
+void ServerConnection::sendModeration(ModerationKind kind, const QString& userId,
+                                      const QStringList& rooms, const QString& reason)
+{
+    const QString who = displayNameForSender(userId);
+    if (rooms.isEmpty()) {
+        const QString text =
+            kind == ModerationKind::Kick ? tr("Couldn't kick %1: they are not in any channel you can see.")
+          : kind == ModerationKind::Ban  ? tr("Couldn't ban %1: no channel to send the ban through.")
+                                         : tr("Couldn't unban %1: no channel to send the unban through.");
+        emitFeedback(text.arg(who), QStringLiteral("error"));
+        return;
+    }
+    const QString requestId = bsfchat::net::newRequestToken();
+    ModerationBatch batch;
+    batch.kind = kind;
+    batch.userId = userId;
+    batch.total = static_cast<int>(rooms.size());
+    batch.remaining = batch.total;
+    m_moderationBatches.insert(requestId, batch);
+    for (const QString& roomId : rooms) {
+        switch (kind) {
+        case ModerationKind::Kick:  m_client->kickUser(roomId, userId, reason, requestId); break;
+        case ModerationKind::Ban:   m_client->banUser(roomId, userId, reason, requestId); break;
+        case ModerationKind::Unban: m_client->unbanUser(roomId, userId, requestId); break;
+        }
+    }
+}
+
+void ServerConnection::onModerationReplied(const QString& requestId, const QString& roomId,
+                                           bool ok, const QString& error)
+{
+    Q_UNUSED(roomId);
+    auto it = m_moderationBatches.find(requestId);
+    if (it == m_moderationBatches.end()) return;
+    if (!ok) {
+        ++it->failed;
+        if (it->firstError.isEmpty()) it->firstError = error;
+    }
+    if (--it->remaining > 0) return;
+    const ModerationBatch b = it.value();
+    m_moderationBatches.erase(it);
+
+    const QString who = displayNameForSender(b.userId);
+    if (b.failed == 0) {
+        const QString text = b.kind == ModerationKind::Kick ? tr("Kicked %1.")
+                           : b.kind == ModerationKind::Ban  ? tr("Banned %1.")
+                                                            : tr("Unbanned %1.");
+        emitFeedback(text.arg(who), QStringLiteral("success"));
+        // The Bans tab reads the server's list where it has one; a change
+        // to it is worth a re-read rather than waiting for the next open.
+        if (b.kind != ModerationKind::Kick) refreshServerBans();
+        return;
+    }
+    if (b.failed == b.total) {
+        const QString text = b.kind == ModerationKind::Kick ? tr("Couldn't kick %1: %2")
+                           : b.kind == ModerationKind::Ban  ? tr("Couldn't ban %1: %2")
+                                                            : tr("Couldn't unban %1: %2");
+        emitFeedback(text.arg(who, b.firstError), QStringLiteral("error"));
+        return;
+    }
+    // Only a kick fans out, so only a kick can half-succeed.
+    emitFeedback(tr("Kicked %1 from %2 of %3 channels; the rest failed: %4")
+                     .arg(who).arg(b.total - b.failed).arg(b.total).arg(b.firstError),
+                 QStringLiteral("error"));
 }
 
 // Server-wide moderation helpers.
@@ -6605,22 +7143,64 @@ void ServerConnection::onDeactivateResponse(int status, const QJsonObject& body)
     emit accountDeactivated(m_serverUrl);
 }
 
+void ServerConnection::refreshServerBans()
+{
+    // Old servers answer 404 once; after that the cache-built list is all
+    // there is and asking again on every tab open is noise.
+    if (m_serverBansUnsupported) return;
+    // A change landed while a read was out: read again when it answers.
+    if (m_serverBansInFlight) { m_serverBansAgain = true; return; }
+    m_serverBansInFlight = true;
+    m_serverBansAgain = false;
+    m_serverBansAccum = QJsonArray();
+    m_serverBansPages = 0;
+    m_client->getServerBans();
+}
+
+void ServerConnection::onServerBansPage(const QJsonArray& bans, const QString& nextFrom)
+{
+    if (!m_serverBansInFlight) return;
+    for (const auto& b : bans) m_serverBansAccum.append(b);
+    // Bounded: a cursor that never ends must not page for ever.
+    if (!nextFrom.isEmpty() && ++m_serverBansPages < 50) {
+        m_client->getServerBans(nextFrom);
+        return;
+    }
+    m_serverBansInFlight = false;
+    m_serverBans = m_serverBansAccum;
+    m_serverBansAccum = QJsonArray();
+    m_memberSnapshotsDirty = true;
+    refreshMemberSnapshots();
+    if (m_serverBansAgain) refreshServerBans();
+}
+
+void ServerConnection::onServerBansFailed(int status, const QString& error)
+{
+    m_serverBansInFlight = false;
+    m_serverBansAccum = QJsonArray();
+    m_serverBansAgain = false;
+    if (status == 404) m_serverBansUnsupported = true;
+    // A 403 (no BAN_MEMBERS) or a network failure leaves the cache-built list
+    // on screen, which is what the tab showed before the endpoint existed.
+    qWarning().noquote() << "[ServerConnection] server_bans failed:" << status << error;
+}
+
 void ServerConnection::kickFromServer(const QString& userId, const QString& reason) {
     const auto rooms = bsfchat::client::moderationRooms(
         bsfchat::client::ModerationAction::Kick, membershipByRoom(userId));
-    for (const QString& roomId : rooms) m_client->kickUser(roomId, userId, reason);
+    sendModeration(ModerationKind::Kick, userId, rooms, reason);
 }
 
 void ServerConnection::banFromServer(const QString& userId, const QString& reason) {
     const auto rooms = bsfchat::client::moderationRooms(
         bsfchat::client::ModerationAction::Ban, membershipByRoom(userId));
-    for (const QString& roomId : rooms) m_client->banUser(roomId, userId, reason);
+    sendModeration(ModerationKind::Ban, userId, rooms, reason);
 }
 
 void ServerConnection::unbanFromServer(const QString& userId) {
     const auto rooms = bsfchat::client::moderationRooms(
         bsfchat::client::ModerationAction::Unban, membershipByRoom(userId));
-    for (const QString& roomId : rooms) m_client->unbanUser(roomId, userId);
+    sendModeration(ModerationKind::Unban, userId, rooms, QString());
 }
 
 QVariantList ServerConnection::buildServerMembers() const {
@@ -6678,16 +7258,13 @@ QVariantList ServerConnection::buildServerMembers() const {
 }
 
 QVariantList ServerConnection::buildBannedMembers() const {
-    // STILL BUILT FROM THE CLIENT CACHE, because there is nothing else to build
-    // it from. The server has the authoritative list — SqliteStore keeps a
-    // `server_bans` table and even exposes list_server_bans() — but as of this
-    // writing that function has no HTTP route and no caller anywhere in
-    // server/, so it is unreachable from here. Until a read endpoint exists,
-    // this list is a projection of the ban membership rows the server writes
-    // into each room, and it under-reports in exactly one case: a user banned
-    // while holding no membership row in any room this client has synced never
-    // appears, so they cannot be unbanned from this tab. Wire this to the real
-    // list the moment the endpoint lands.
+    // The server's own list (GET bsfchat/server_bans, fetched by
+    // refreshServerBans when the Bans tab opens) is merged with the ban rows
+    // this client's sync has cached. The server list is what makes a user
+    // banned while holding no membership row in any synced room visible — and
+    // so unbannable — here; the cache keeps legacy per-room bans (which the
+    // server still lets us lift) and is all there is on a server that predates
+    // the endpoint or for a moderator it refuses.
     //
     // Walk the per-room member cache, keeping the latest membership event
     // per (roomId, userId). Collect entries whose latest state is "ban" and
@@ -6729,6 +7306,19 @@ QVariantList ServerConnection::buildBannedMembers() const {
                 a.reason = js::qstr(ev.content.data, "reason");
             }
         }
+    }
+
+    for (const auto& v : m_serverBans) {
+        const QJsonObject b = v.toObject();
+        const QString uid = b.value(QStringLiteral("user_id")).toString();
+        if (uid.isEmpty()) continue;
+        Agg& a = byUser[uid];
+        if (a.displayName.isEmpty()) {
+            a.displayName = m_userDisplayNames.value(uid);
+            if (a.displayName.isEmpty())
+                a.displayName = b.value(QStringLiteral("display_name")).toString();
+        }
+        if (a.reason.isEmpty()) a.reason = b.value(QStringLiteral("reason")).toString();
     }
 
     QVariantList out;

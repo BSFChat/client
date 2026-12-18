@@ -740,7 +740,13 @@ Rectangle {
                         // simply absent explains nothing.
                         enabled: typeof camera !== "undefined"
                                  && camera.canHideIpWhileSharing()
-                        onTriggered: camera.setHideIpForShare(checked)
+                        onTriggered: {
+                            camera.setHideIpForShare(checked);
+                            // Show what is in force: it can be refused
+                            // mid-camera, and the global setting wins.
+                            checked = camera.hideIpForShare()
+                                || appSettings.voiceRelayMode === "relayOnly";
+                        }
                     }
                 }
 

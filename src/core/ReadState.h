@@ -28,6 +28,9 @@
 #include <QJsonValue>
 #include <QtGlobal>
 
+#include <algorithm>
+#include <optional>
+
 namespace bsfchat::client {
 
 // "Seen, nothing read." Positive so it is distinguishable from the absent
@@ -104,6 +107,34 @@ inline bool isUnread(qint64 lastMessageTs, qint64 lastReadTs)
 inline bool readMarkerAdvances(qint64 storedTs, qint64 candidateTs)
 {
     return candidateTs > storedTs;
+}
+
+// WHAT ONE /sync BATCH DOES TO A ROOM'S UNREAD BADGE.
+//
+// Being the active room is not reading it. The sync handler used to zero the
+// open channel's badge and post a read marker for every inbound message in it
+// even when that connection was not the server on screen, the window was in
+// the background, or the user was scrolled up in history.
+//
+//   viewing     the room is on screen, in front, parked at its end: it is
+//               read, and the marker goes forward.
+//   readLocally the view already marked this batch read (it does so as rows
+//               land); the server's count in this same response predates that.
+//   otherwise   the server's count — if it sent one. A room in a batch only
+//               for its typing list carries no count, and that is not zero.
+struct SyncUnreadUpdate {
+    enum class Action { Keep, Set, MarkRead };
+    Action action = Action::Keep;
+    int value = 0;
+};
+
+inline SyncUnreadUpdate syncUnreadUpdate(bool viewing, bool readLocally,
+                                         std::optional<int> serverUnread)
+{
+    if (viewing) return {SyncUnreadUpdate::Action::MarkRead, 0};
+    if (readLocally) return {SyncUnreadUpdate::Action::Set, 0};
+    if (serverUnread) return {SyncUnreadUpdate::Action::Set, std::max(0, *serverUnread)};
+    return {};
 }
 
 } // namespace bsfchat::client
