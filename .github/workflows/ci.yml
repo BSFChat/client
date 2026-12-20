@@ -1459,61 +1459,73 @@ jobs:
   # the required set instead, where it is visible.
   ios:
     name: iOS (archive + TestFlight)
-    runs-on: macos-15
+    # xcode-27, not macos-15: see "Select Xcode" below.
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      # Apple refuses an upload built against an SDK older than iOS 26:
+      # Apple's upload floor moves every year:
       #
       #   Validation failed. SDK version issue. This app was built with
       #   the iOS 18.5 SDK. All iOS and iPadOS apps must be built with
       #   the iOS 26 SDK or later, included in Xcode 26 or later, in
       #   order to be uploaded to App Store Connect.
       #
-      # The runner image ships several Xcodes and DEFAULTS TO 16.4,
-      # whose SDK is iOS 18.5 — so doing nothing here produced an
-      # archive that built, signed and exported perfectly and was then
-      # rejected at the last step, which is the most expensive place to
-      # find out.
+      # and from April 2027 the same message names iOS 27. Every upload
+      # built with the iOS 26.2 SDK (Xcode 26.3 on macos-15) already
+      # carried "Starting April 2027, iOS and iPadOS apps must be built
+      # with the iOS 27 SDK" as an App Store Connect warning, emailed to
+      # the account holder each time.
       #
-      # Chooses the newest Xcode 26.x present rather than pinning an
-      # exact version: the image rotates these (26.0.1, 26.1.1, 26.2,
-      # 26.3 at the time of writing) and a hard pin would break on the
-      # next rotation, in this same expensive way. Sorted with `sort -V`
-      # so 26.10 would beat 26.9.
+      # GitHub does not put a new major Xcode on the existing macOS
+      # images: macos-15 and macos-26 stop at Xcode 26.x, and Xcode 27
+      # lives only on the dedicated `xcode-27` runner label (GA since
+      # October 2026). Hence the runs-on above. Next year, expect an
+      # `xcode-28` label and bump MIN_XCODE with it.
       #
-      # Fails loudly if no Xcode 26 exists rather than silently falling
-      # back to the default — a silent fallback is exactly how the
+      # Chooses the newest RELEASED Xcode $MIN_XCODE.x present rather than
+      # pinning one: the image rotates point releases and a hard pin
+      # would break on the next rotation. Release-candidate and beta
+      # bundles (Xcode_27.3_Release_Candidate.app) are excluded by the
+      # regex: a store build should come from a shipped toolchain, and
+      # beta Xcodes cannot submit at all.
+      # `sort -V` so 27.10 would beat 27.9.
+      #
+      # Fails loudly if none exists rather than silently falling back to
+      # the image default — a silent fallback is exactly how the first
       # rejection above reached Apple.
-      - name: Select Xcode 26 (iOS 26 SDK — required for upload)
+      - name: Select Xcode (newest SDK — required for upload)
+        env:
+          MIN_XCODE: '27'
         run: |
           set -euo pipefail
-          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null \
+               | grep -E "/Xcode_${MIN_XCODE}(\.[0-9]+)*\.app\$" \
+               | sort -V | tail -1 || true)
           if [ -z "${XC:-}" ]; then
-            echo "::error::No Xcode 26 on this runner. Apple requires the" \
-                 "iOS 26 SDK or later for App Store Connect uploads, and" \
-                 "the image default is too old. Available:"
+            echo "::error::No released Xcode $MIN_XCODE on this runner." \
+                 "Apple requires the iOS $MIN_XCODE SDK or later for" \
+                 "App Store Connect uploads. Available:"
             ls -d /Applications/Xcode*.app || true
             exit 1
           fi
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           echo "Selected $XC"
           "$XC/Contents/Developer/usr/bin/xcodebuild" -version
-          # Assert the SDK actually is >= 26, rather than trusting the
-          # app bundle's name to describe what is inside it.
+          # Assert the SDK actually is new enough, rather than trusting
+          # the app bundle's name to describe what is inside it.
           SDK=$("$XC/Contents/Developer/usr/bin/xcodebuild" -showsdks \
                 | sed -n 's/.*-sdk iphoneos\([0-9][0-9.]*\).*/\1/p' \
                 | sort -V | tail -1)
           echo "Newest iphoneos SDK in this Xcode: ${SDK:-none}"
-          case "${SDK:-0}" in
-            2[6-9]*|[3-9][0-9]*) ;;
-            *) echo "::error::Xcode at $XC provides iphoneos SDK" \
-                    "'${SDK:-none}', which is below the iOS 26 Apple" \
-                    "requires for uploads."
-               exit 1 ;;
-          esac
+          if ! [[ "${SDK:-}" =~ ^[0-9]+ ]] || [ "${SDK%%.*}" -lt "$MIN_XCODE" ]; then
+            echo "::error::Xcode at $XC provides iphoneos SDK" \
+                 "'${SDK:-none}', which is below the iOS $MIN_XCODE" \
+                 "Apple requires for uploads."
+            exit 1
+          fi
 
       # Same grammar as the build job's "Derive version", plus one extra
       # output. CFBundleVersion must STRICTLY INCREASE across uploads
@@ -1843,7 +1855,7 @@ jobs:
       # Xcode generator writes no .xcscheme files unless asked.
       - name: Configure (iOS device)
         run: |
-          export PATH="$HOME/Library/Python/3.12/bin:$HOME/Library/Python/3.13/bin:$PATH"
+          export PATH="$HOME/Library/Python/3.12/bin:$HOME/Library/Python/3.13/bin:$HOME/Library/Python/3.15/bin:$PATH"
           OPENSSL_IOS="$GITHUB_WORKSPACE/deps/openssl-ios-device"
           "$QT_ROOT_DIR/bin/qt-cmake" -B build-ios -G Xcode -Wno-dev \
             -DCMAKE_SYSTEM_NAME=iOS \
